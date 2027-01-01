@@ -41,7 +41,7 @@ priv fn request(model: str, messages_json: str, tools_enabled: bool) -> std.byte
     body.push_str(std.json.encode(model))
     body.push_str(",\"messages\":")
     body.push_str(messages_json)
-    body.push_str(",\"stream\":true")
+    body.push_str(",\"stream\":true,\"max_completion_tokens\":2048")
     if tools_enabled {
         body.push_str(",\"parallel_tool_calls\":false,\"tools\":")
         body.push_str(TOOL_SPEC)
@@ -135,7 +135,7 @@ priv fn chunk(mut d: Decoder, data: [u8]) -> str fails { std.json.Bad, OpenAiErr
     delta.opt_str("content")? ?? ""
 }
 
-priv fn dispatch(mut d: Decoder, on_text: (str) -> ()) needs { std.sys.Stdio } fails { OpenAiError } {
+priv fn dispatch(mut d: Decoder, on_text: (str) -> ()) fails { OpenAiError } {
     if !d.has_data { return }
     if d.done { fail .InvalidStream }
     if d.event.len() == 6 && std.bytes.starts_with(d.event.view_of(), "[DONE]") {
@@ -156,7 +156,7 @@ priv fn dispatch(mut d: Decoder, on_text: (str) -> ()) needs { std.sys.Stdio } f
     d.event.clear()
 }
 
-priv fn line(mut d: Decoder, on_text: (str) -> ()) needs { std.sys.Stdio } fails { OpenAiError } {
+priv fn line(mut d: Decoder, on_text: (str) -> ()) fails { OpenAiError } {
     let bytes = d.line.view_of()
     if bytes.len == 0 {
         dispatch(mut d, on_text)?
@@ -173,7 +173,7 @@ priv fn line(mut d: Decoder, on_text: (str) -> ()) needs { std.sys.Stdio } fails
     d.line.clear()
 }
 
-priv fn feed(mut d: Decoder, data: [u8], on_text: (str) -> ()) needs { std.sys.Stdio } fails { OpenAiError } {
+priv fn feed(mut d: Decoder, data: [u8], on_text: (str) -> ()) fails { OpenAiError } {
     for byte in data {
         if byte == 10 && d.saw_cr {
             d.saw_cr = false
@@ -206,7 +206,7 @@ priv fn complete(d: Decoder) -> Turn fails { OpenAiError } {
 /// Stream one Chat Completions turn using curl 8.3+ and its inherited OPENAI_API_KEY.
 /// Text callbacks are incremental. The final Turn, including any tool call, is only available
 /// after a complete SSE stream and successful HTTP transfer.
-pub fn stream(model: str, messages_json: str, tools_enabled: bool, on_text: (str) -> ()) -> Turn needs { std.sys.Stdio, std.sys.Process } fails { OpenAiError } {
+pub fn stream(model: str, messages_json: str, tools_enabled: bool, on_text: (str) -> ()) -> Turn needs { std.sys.Process } fails { OpenAiError } {
     let body = request(model, messages_json, tools_enabled)?
     let cmd = std.sys.argv_command([
         "curl", "--disable", "--silent", "--no-buffer", "--fail",

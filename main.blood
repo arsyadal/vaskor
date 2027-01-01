@@ -1,13 +1,238 @@
 namespace vaskor
 
-pub fn greet() -> str {
-    "hello from vaskor\n"
+priv const HELP: str = "Vaskor 0.1.0\n\nUsage:\n  vaskor run [--provider mock|openai] [--model MODEL] [--allow-list] [--] PROMPT\n  vaskor --help\n  vaskor --version\n\nThe default provider is offline mock. OpenAI needs --model and OPENAI_API_KEY.\n--allow-list lets the provider request visible workspace names once.\n"
+
+priv struct Config {
+    provider: str,
+    model: str,
+    allow_list: bool,
+    prompt: str,
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+priv struct UsageError { message: str }
+
+@derive(std.Json)
+priv struct FunctionCall {
+    name: str,
+    arguments: str,
 }
 
-test "greets" {
-    assert greet() == "hello from vaskor\n"
+@derive(std.Json)
+priv struct ToolCall {
+    id: str,
+    r#type: str = "function",
+    function: FunctionCall,
+}
+
+@derive(std.Json)
+priv struct Message {
+    role: str,
+    content: str,
+    @std.Json(omit_empty)
+    tool_calls: Vec<ToolCall> = [],
+    @std.Json(omit_empty)
+    tool_call_id: str = "",
+}
+
+priv fn parse_run(args: Vec<str>) -> Config fails { UsageError } {
+    let provider = "mock"
+    let has_provider = false
+    let model = ""
+    let allow_list = false
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--" {
+            i += 1
+            break
+        }
+        if arg == "--allow-list" {
+            if allow_list { fail UsageError { message: "duplicate --allow-list" } }
+            allow_list = true
+            i += 1
+        } else if arg == "--provider" || arg == "--model" {
+            if i + 1 >= args.len() { fail UsageError { message: "missing option value" } }
+            let value = args[i + 1]
+            if arg == "--provider" {
+                if has_provider { fail UsageError { message: "duplicate --provider" } }
+                if value != "mock" && value != "openai" {
+                    fail UsageError { message: "provider must be mock or openai" }
+                }
+                provider = value.clone()
+                has_provider = true
+            } else {
+                if !model.is_empty() { fail UsageError { message: "duplicate --model" } }
+                if value.trim().is_empty() || value.starts_with("-") || value.len() > 128 {
+                    fail UsageError { message: "invalid model name" }
+                }
+                model = value.clone()
+            }
+            i += 2
+        } else {
+            if arg.starts_with("-") { fail UsageError { message: "unknown flag (use -- before a prompt starting with -)" } }
+            break
+        }
+    }
+    if i >= args.len() || args.len() - i != 1 {
+        fail UsageError { message: "expected one quoted prompt" }
+    }
+    let prompt = args[i]
+    if prompt.trim().is_empty() || prompt.len() > 16384 {
+        fail UsageError { message: "prompt must be nonempty and at most 16384 bytes" }
+    }
+    if provider == "openai" && model.is_empty() {
+        fail UsageError { message: "--provider openai requires --model MODEL" }
+    }
+    if provider == "mock" && !model.is_empty() {
+        fail UsageError { message: "--model is only used with --provider openai" }
+    }
+    Config { provider: provider, model: model, allow_list: allow_list, prompt: prompt.clone() }
+}
+
+priv fn emit(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(vaskor.runtime.terminal_text(text))?
+}
+
+priv fn live_turn(model: str, messages: Vec<Message>, tools_enabled: bool) -> (vaskor.openai.Turn, bool)
+    needs { std.sys.Stdio, std.sys.Process } fails { vaskor.openai.OpenAiError } {
+    let wrote = true
+    let turn = vaskor.openai.stream(model, std.json.encode(messages), tools_enabled) { text =>
+        if wrote { wrote = (try emit(text)).is_ok() }
+    }?
+    (turn, wrote)
+}
+
+priv fn run_mock(config: Config, mut session: vaskor.runtime.Session) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
+    let heading = "[mock] Received: "
+    let prompt = "${config.prompt}\n"
+    emit(heading) catch { std.sys.IoError { .. } => return .Some("could not write model output") }
+    emit(prompt) catch { std.sys.IoError { .. } => return .Some("could not write model output") }
+    session.response = "$heading$prompt"
+    if config.allow_list {
+        vaskor.runtime.authorize_list(config.allow_list, "list_workspace", "{}") catch {
+            e => return .Some(vaskor.runtime.describe(e)),
+        }
+        let result = vaskor.runtime.list_workspace() catch { std.sys.IoError { .. } => return .Some("could not list the workspace root") }
+        let line = "[mock] Listed ${result.names.len()} visible workspace entries.\n"
+        session.tool_result = .Some(result)
+        emit(line) catch { std.sys.IoError { .. } => return .Some("could not write model output") }
+        session.response.push(line)
+    }
+    .None
+}
+
+priv fn run_live(config: Config, path: str, mut session: vaskor.runtime.Session) -> Option<str>
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let .Some(key) = std.sys.Env.var_non_empty("OPENAI_API_KEY") else {
+        return .Some("OPENAI_API_KEY is required for the OpenAI provider")
+    }
+    for i in 0..key.len() {
+        let byte = key.byte(i)
+        if byte <= 32 || byte >= 127 {
+            return .Some("OPENAI_API_KEY must contain only printable non-space ASCII")
+        }
+    }
+    let messages: Vec<Message> = [Message { role: "user", content: config.prompt.clone() }]
+    let (first, first_wrote) = live_turn(config.model, messages, config.allow_list) catch {
+        e => return .Some("OpenAI turn failed: ${std.text.show(e)}"),
+    }
+    session.response = first.text.clone()
+    if !first_wrote { return .Some("could not write model output") }
+    if first.call is .Some(call) {
+        vaskor.runtime.authorize_list(config.allow_list, call.name, call.arguments) catch {
+            e => return .Some(vaskor.runtime.describe(e)),
+        }
+        let listing = vaskor.runtime.list_workspace() catch {
+            std.sys.IoError { .. } => return .Some("could not list the workspace root"),
+        }
+        let tool_output = std.json.encode(listing)
+        session.tool_result = .Some(listing)
+        vaskor.runtime.save_session(path, session) catch {
+            std.sys.IoError { .. } => return .Some("could not save the tool result"),
+        }
+        messages.push(Message {
+            role: "assistant", content: first.text.clone(),
+            tool_calls: [ToolCall {
+                id: call.id.clone(),
+                function: FunctionCall { name: call.name.clone(), arguments: call.arguments.clone() },
+            }],
+        })
+        messages.push(Message { role: "tool", content: tool_output, tool_call_id: call.id.clone() })
+        let (final_turn, final_wrote) = live_turn(config.model, messages, false) catch {
+            e => return .Some("OpenAI final turn failed: ${std.text.show(e)}"),
+        }
+        session.response.push(final_turn.text)
+        if !final_wrote { return .Some("could not write model output") }
+        if final_turn.call.is_some() {
+            return .Some(vaskor.runtime.describe(.UnexpectedTool))
+        }
+    }
+    if !session.response.is_empty() && !session.response.ends_with("\n") {
+        emit("\n") catch { std.sys.IoError { .. } => return .Some("could not write model output") }
+    }
+    .None
+}
+
+priv fn run(config: Config) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let id = vaskor.runtime.new_id() catch {
+        _ => { std.sys.Stdio.eprintln("vaskor: could not create a session ID"); return 1 },
+    }
+    let session = vaskor.runtime.Session {
+        id: id, provider: config.provider.clone(), model: config.model.clone(), prompt: config.prompt.clone(),
+    }
+    let path = vaskor.runtime.start_session(session) catch {
+        vaskor.runtime.Error.StateDirectory => { std.sys.Stdio.eprintln("vaskor: session state must be a real, private directory"); return 1 },
+        vaskor.runtime.Error.MissingHome => { std.sys.Stdio.eprintln("vaskor: HOME must point to an absolute path for session storage"); return 1 },
+        _ => { std.sys.Stdio.eprintln("vaskor: could not create session storage under ~/.vaskor"); return 1 },
+    }
+    std.sys.Stdio.eprintln("session: ${vaskor.runtime.terminal_text(path)}")
+    let error: Option<str> = if config.provider == "mock" {
+        run_mock(config, mut session)
+    } else {
+        run_live(config, path, mut session)
+    }
+    let code: u8 = if error is .Some(message) {
+        session.status = "failed"
+        session.error = .Some(message.clone())
+        std.sys.Stdio.eprintln("vaskor: $message")
+        1
+    } else {
+        session.status = "completed"
+        0
+    }
+    vaskor.runtime.save_session(path, session) catch {
+        _ => { std.sys.Stdio.eprintln("vaskor: could not save the final session state"); return 1 },
+    }
+    code
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let args = std.os.args()
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" || (args.len() == 2 && args[0] == "run" && args[1] == "--help") {
+        std.sys.Stdio.write_out(HELP) catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    if args.len() == 1 && args[0] == "--version" {
+        std.sys.Stdio.write_out("vaskor 0.1.0\n") catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    if args[0] != "run" {
+        std.sys.Stdio.eprintln("vaskor: unknown command (try --help)")
+        return 2
+    }
+    let config = parse_run(args) catch {
+        UsageError { message } => { std.sys.Stdio.eprintln("vaskor: $message (try --help)"); return 2 },
+    }
+    run(config)
+}
+
+test "run defaults offline and requires an explicit live model" {
+    let config = parse_run(["run", "hello"])?
+    assert config.provider == "mock"
+    assert !config.allow_list
+    assert (try parse_run(["run", "--provider", "openai", "hello"])).is_err()
+    let live = parse_run(["run", "--allow-list", "--provider", "openai", "--model", "test-model", "--", "-hello"])?
+    assert live.provider == "openai"
+    assert live.allow_list
+    assert live.prompt == "-hello"
 }

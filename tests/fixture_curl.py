@@ -12,6 +12,7 @@ assert sys.argv[-1] == "https://api.openai.com/v1/chat/completions"
 assert sys.argv[1] in ("--disable", "-q")
 request = json.load(sys.stdin)
 assert request["stream"] is True
+assert request["max_completion_tokens"] == 2048
 with Path(os.environ["VASKOR_TEST_REQUESTS"]).open("a", encoding="utf-8") as log:
     log.write(json.dumps(request) + "\n")
 
@@ -39,3 +40,7 @@ else:
     event({}, "stop")
 if scenario != "incomplete":
     print("data: [DONE]", end="\n\n", flush=True)
+if "--write-out" in sys.argv:
+    index = sys.argv.index("--write-out")
+    assert sys.argv[index + 1] == "%{stderr}%{http_code}"
+    print("502" if scenario == "bad_http_status" else "200", end="", file=sys.stderr)

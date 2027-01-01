@@ -12,9 +12,9 @@ Vaskor is a native coding agent harness written in Blood. `vaskor` is its first 
 ## Boundaries
 
 - Model output and workspace data are untrusted. Escape terminal control characters in streamed output. Tool authorization lives in the runtime, not in the provider prompt.
-- Live mode can send the prompt and, if separately authorized, visible workspace names to OpenAI. The mock never makes a network request. Credentials must not be persisted or passed in process arguments.
+- Live mode can send the prompt and, if separately authorized, visible workspace names to OpenAI. The mock never makes a network request. The API credential stays in the process environment, not session records or process arguments.
 - Session records contain prompts, model responses, and possibly workspace names. Keep them outside the workspace in a private state directory. Saving is local, not synced by Vaskor.
-- Bound turns, prompt size, response size and tool output. This version is not a sandbox, crash recovery system, or durable task scheduler.
+- The prompt is capped at 16 KiB, the tool returns at most 64 names, and a run makes at most two model requests. Each OpenAI request asks for at most 2,048 completion tokens and times out after 300 seconds. This version is not a sandbox, crash recovery system, or durable task scheduler.
 
 ## Acceptance
 

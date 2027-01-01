@@ -144,6 +144,13 @@ class Acceptance(unittest.TestCase):
     def test_incomplete_live_response_is_not_success(self):
         process = self.live(scenario="incomplete")
         self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertIn("IncompleteStream", process.stderr)
+        self.assertEqual(self.session(process)["status"], "failed")
+
+    def test_non_200_status_is_not_success_even_with_valid_sse(self):
+        process = self.live(scenario="bad_http_status")
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertIn("TransportFailed", process.stderr)
         self.assertEqual(self.session(process)["status"], "failed")
 
     def test_missing_key_fails_without_starting_transport(self):
@@ -151,6 +158,13 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(process.returncode, 1, process.stderr)
         self.assertIn("OPENAI_API_KEY", process.stderr)
         self.assertEqual(self.session(process)["status"], "failed")
+        self.assertFalse(self.requests.exists())
+
+    def test_key_with_header_whitespace_is_not_forwarded(self):
+        self.env["OPENAI_API_KEY"] = "value\nAnother-Header: value"
+        process = self.live()
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertIn("printable non-space", process.stderr)
         self.assertFalse(self.requests.exists())
 
     def test_refuses_symlinked_session_root(self):
