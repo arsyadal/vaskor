@@ -1,0 +1,324 @@
+namespace vaskor.openai
+
+pub struct Call {
+    pub id: str,
+    pub name: str,
+    pub arguments: str,
+}
+
+pub struct Turn {
+    pub text: str,
+    pub call: Option<Call>,
+}
+
+@derive(std.Show, Copy)
+pub enum OpenAiError {
+    InvalidRequest,
+    TransportFailed,
+    InvalidStream,
+    IncompleteStream,
+}
+
+priv const TOOL: str = "list_workspace"
+priv const TOOL_SPEC: str = "[{\"type\":\"function\",\"function\":{\"name\":\"list_workspace\",\"description\":\"List entries in the current workspace.\",\"strict\":true,\"parameters\":{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}}}]"
+// Limit each SSE line, event, and accumulated output buffer independently.
+priv const LIMIT: u64 = 8388608
+
+priv fn document(src: [u8]) -> std.json.Cursor from { src } fails { std.json.Bad, OpenAiError } {
+    if !std.bytes.is_valid_utf8_range(src, 0, src.len) { fail .InvalidStream }
+    let scan = std.json.Cursor.new(src)
+    if scan.next_doc()?.is_none() { fail .InvalidStream }
+    if !scan.at_end() { fail .InvalidStream }
+    std.json.Cursor.new(src)
+}
+
+priv fn request(model: str, messages_json: str, tools_enabled: bool) -> std.bytes.Bytes fails { OpenAiError } {
+    let messages = document(messages_json) catch { _ => fail .InvalidRequest }
+    let kind = messages.kind() catch { _ => fail .InvalidRequest }
+    if !(kind is .Array) || model.len == 0 { fail .InvalidRequest }
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"model\":")
+    body.push_str(std.json.encode(model))
+    body.push_str(",\"messages\":")
+    body.push_str(messages_json)
+    body.push_str(",\"stream\":true")
+    if tools_enabled {
+        body.push_str(",\"parallel_tool_calls\":false,\"tools\":")
+        body.push_str(TOOL_SPEC)
+    }
+    body.push_str("}")
+    body
+}
+
+priv struct Decoder {
+    tools_enabled: bool,
+    line: std.bytes.Bytes,
+    event: std.bytes.Bytes,
+    has_data: bool = false,
+    saw_cr: bool = false,
+    done: bool = false,
+    finish: str = "",
+    text: std.bytes.Bytes,
+    id: str = "",
+    name: std.bytes.Bytes,
+    arguments: std.bytes.Bytes,
+}
+
+priv fn decoder(tools_enabled: bool) -> Decoder {
+    Decoder {
+        tools_enabled,
+        line: std.bytes.Bytes.new(),
+        event: std.bytes.Bytes.new(),
+        text: std.bytes.Bytes.new(),
+        name: std.bytes.Bytes.new(),
+        arguments: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn append(mut bytes: std.bytes.Bytes, text: str) fails { OpenAiError } {
+    if text.len > LIMIT - bytes.len() { fail .InvalidStream }
+    bytes.push_str(text)
+}
+
+priv fn single(array: std.json.Cursor) -> std.json.Cursor from { array } fails { std.json.Bad, OpenAiError } {
+    let scan = array
+    if scan.next_elem()?.is_none() || scan.next_elem()?.is_some() { fail .InvalidStream }
+    array.index(0)?
+}
+
+priv fn unique_fields(object: std.json.Cursor) fails { std.json.Bad, OpenAiError } {
+    let scan = object
+    let keys = std.BTreeSet.new<str>()
+    while scan.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        if !keys.insert(move key) { fail .InvalidStream }
+    }
+}
+
+priv fn tool_delta(mut d: Decoder, calls: std.json.Cursor) fails { std.json.Bad, OpenAiError } {
+    if !d.tools_enabled { fail .InvalidStream }
+    let call = single(calls)?
+    unique_fields(call)?
+    if call.field("index")?.as_u64()? != 0 { fail .InvalidStream }
+    let id = call.opt_str("id")?
+    let kind = call.opt_str("type")?
+    if d.id.len == 0 {
+        let .Some(first_id) = id else { fail .InvalidStream }
+        if first_id.len == 0 || (kind ?? "") != "function" { fail .InvalidStream }
+        d.id = first_id
+    } else if id.is_some() || kind.is_some() {
+        fail .InvalidStream
+    }
+    let function = call.field("function")?
+    unique_fields(function)?
+    if function.opt_str("name")? is .Some(name) { append(mut d.name, name)? }
+    if function.opt_str("arguments")? is .Some(arguments) { append(mut d.arguments, arguments)? }
+}
+
+priv fn chunk(mut d: Decoder, data: [u8]) -> str fails { std.json.Bad, OpenAiError } {
+    let root = document(data)?
+    unique_fields(root)?
+    if root.get_field("error")?.is_some() { fail .InvalidStream }
+    let choice = single(root.field("choices")?)?
+    unique_fields(choice)?
+    if d.finish.len != 0 { fail .InvalidStream }
+    if choice.field("index")?.as_u64()? != 0 { fail .InvalidStream }
+    let delta = choice.field("delta")?
+    unique_fields(delta)?
+    if delta.get_field("function_call")?.is_some() { fail .InvalidStream }
+    if delta.get_field("tool_calls")? is .Some(calls) { tool_delta(mut d, calls)? }
+    if choice.opt_str("finish_reason")? is .Some(reason) {
+        if reason != "stop" && reason != "tool_calls" { fail .IncompleteStream }
+        if (reason == "tool_calls") != (d.id.len != 0) { fail .InvalidStream }
+        d.finish = reason
+    }
+    delta.opt_str("content")? ?? ""
+}
+
+priv fn dispatch(mut d: Decoder, on_text: (str) -> ()) needs { std.sys.Stdio } fails { OpenAiError } {
+    if !d.has_data { return }
+    if d.done { fail .InvalidStream }
+    if d.event.len() == 6 && std.bytes.starts_with(d.event.view_of(), "[DONE]") {
+        if d.finish.len == 0 { fail .IncompleteStream }
+        d.done = true
+    } else {
+        // Keep the pending SSE event separate from mutable turn state while decoding it.
+        let event = move d.event
+        d.event = std.bytes.Bytes.new()
+        let text = chunk(mut d, event.view_of()) catch {
+            OpenAiError.IncompleteStream => fail .IncompleteStream,
+            _ => fail .InvalidStream,
+        }
+        append(mut d.text, text)?
+        if text.len != 0 { on_text(text) }
+    }
+    d.has_data = false
+    d.event.clear()
+}
+
+priv fn line(mut d: Decoder, on_text: (str) -> ()) needs { std.sys.Stdio } fails { OpenAiError } {
+    let bytes = d.line.view_of()
+    if bytes.len == 0 {
+        dispatch(mut d, on_text)?
+        return
+    }
+    if (bytes.len == 4 && std.bytes.starts_with(bytes, "data")) || std.bytes.starts_with(bytes, "data:") {
+        let start: u64 = if bytes.len >= 5 { 5 } else { 4 }
+        if start < bytes.len && bytes[start] == 32 { start = start + 1 }
+        if bytes.len - start + 1 > LIMIT - d.event.len() { fail .InvalidStream }
+        if d.has_data { d.event.push_byte(10) }
+        d.event.push_bytes(bytes[start..bytes.len])
+        d.has_data = true
+    }
+    d.line.clear()
+}
+
+priv fn feed(mut d: Decoder, data: [u8], on_text: (str) -> ()) needs { std.sys.Stdio } fails { OpenAiError } {
+    for byte in data {
+        if byte == 10 && d.saw_cr {
+            d.saw_cr = false
+            continue
+        }
+        d.saw_cr = byte == 13
+        if byte == 10 || byte == 13 {
+            line(mut d, on_text)?
+        } else {
+            if d.line.len() == LIMIT { fail .InvalidStream }
+            d.line.push_byte(byte)
+        }
+    }
+}
+
+priv fn complete(d: Decoder) -> Turn fails { OpenAiError } {
+    if !d.done || d.line.len() != 0 || d.has_data { fail .IncompleteStream }
+    let call: Option<Call> = .None
+    if d.finish == "tool_calls" {
+        let name = d.name.to_str() catch { _ => fail .InvalidStream }
+        let arguments = d.arguments.to_str() catch { _ => fail .InvalidStream }
+        let doc = document(arguments) catch { _ => fail .InvalidStream }
+        if (doc.next_field() catch { _ => fail .InvalidStream }).is_some() || name != TOOL { fail .InvalidStream }
+        call = .Some(Call { id: d.id.clone(), name, arguments })
+    }
+    let text = d.text.to_str() catch { _ => fail .InvalidStream }
+    Turn { text, call }
+}
+
+/// Stream one Chat Completions turn using curl 8.3+ and its inherited OPENAI_API_KEY.
+/// Text callbacks are incremental. The final Turn, including any tool call, is only available
+/// after a complete SSE stream and successful HTTP transfer.
+pub fn stream(model: str, messages_json: str, tools_enabled: bool, on_text: (str) -> ()) -> Turn needs { std.sys.Stdio, std.sys.Process } fails { OpenAiError } {
+    let body = request(model, messages_json, tools_enabled)?
+    let cmd = std.sys.argv_command([
+        "curl", "--disable", "--silent", "--no-buffer", "--fail",
+        "--proto", "=https", "--proxy", "", "--connect-timeout", "15", "--max-time", "300",
+        "--variable", "%OPENAI_API_KEY", "--expand-header", "Authorization: Bearer {{OPENAI_API_KEY}}",
+        "--header", "Content-Type: application/json", "--header", "Accept: text/event-stream",
+        "--write-out", "%{stderr}%{http_code}",
+        "--data-binary", "@-", "https://api.openai.com/v1/chat/completions",
+    ])
+    std.sys.timeout(mut cmd, 305000000000)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true,
+    }) catch { _ => fail .TransportFailed }
+    let d = decoder(tools_enabled)
+    let status = std.bytes.Bytes.new()
+    try {
+        child.write_all(body.view_of()) catch { _ => fail OpenAiError.TransportFailed }
+        child.close_stdin()
+        let buffer = std.bytes.Bytes.new()
+        while (child.read_stdout_some(mut buffer) catch { _ => fail OpenAiError.TransportFailed }) != 0 {
+            feed(mut d, buffer.view_of(), on_text)?
+            buffer.clear()
+        }
+        while (child.read_stderr_some(mut status) catch { _ => fail OpenAiError.TransportFailed }) != 0 {
+            if status.len() > 3 { fail .TransportFailed }
+        }
+    } catch {
+        e => { child.abort(); fail e },
+    }
+    let exit = child.close_exit() catch { _ => fail .TransportFailed }
+    if !(exit is .Code { code: 0 }) || status.len() != 3 || !std.bytes.starts_with(status.view_of(), "200") {
+        fail .TransportFailed
+    }
+    complete(d)?
+}
+
+priv fn ignore_text(_: str) {}
+
+priv fn capture_text(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch { _ => assert false }
+}
+
+test "OpenAI emits each complete SSE event before the turn ends" {
+    provide { std.sys.Stdio.Capture } {
+        let d = decoder(false)
+        feed(mut d, ": keepalive\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hé", capture_text)?
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        feed(mut d, "llo\"},\"finish_reason\":null}]}\r", capture_text)?
+        feed(mut d, "\n\r\n", capture_text)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "héllo"
+        feed(mut d, "data: {\"choices\":[\ndata: {\"index\":0,\"delta\":{\"content\":\"!\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", capture_text)?
+        let turn = complete(d)?
+        assert turn.text == "héllo!"
+        assert turn.call.is_none()
+        assert std.sys.Stdio.Capture.stdout_text()? == "héllo!"
+    }
+}
+
+priv const CALL_OPEN: str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"list_workspace\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n"
+priv const CALL_CLOSE: str = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+
+priv fn arguments_event(part: str) -> str {
+    let encoded = std.json.encode(part)
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":${encoded}}}]},\"finish_reason\":null}]}\n\n"
+}
+
+test "OpenAI joins streamed tool arguments and validates the complete call" {
+    provide { std.sys.Stdio.Capture } {
+        let d = decoder(true)
+        feed(mut d, CALL_OPEN, ignore_text)?
+        feed(mut d, arguments_event("{"), ignore_text)?
+        feed(mut d, arguments_event("}"), ignore_text)?
+        feed(mut d, CALL_CLOSE, ignore_text)?
+        let turn = complete(d)?
+        let .Some(call) = turn.call else { assert false; return }
+        assert call.id == "call_1"
+        assert call.name == "list_workspace"
+        assert call.arguments == "{}"
+        assert turn.text == ""
+    }
+}
+
+test "OpenAI rejects missing terminator, extra calls, nonempty arguments and malformed JSON" {
+    provide { std.sys.Stdio.Capture } {
+        let d = decoder(true)
+        feed(mut d, CALL_OPEN, ignore_text)?
+        assert (try complete(d)).is_err()
+        assert (try feed(mut d, CALL_OPEN, ignore_text)).is_err()
+        d = decoder(false)
+        assert (try feed(mut d, CALL_OPEN, ignore_text)).is_err()
+        d = decoder(true)
+        feed(mut d, CALL_OPEN, ignore_text)?
+        feed(mut d, arguments_event("{\"path\":\".\"}"), ignore_text)?
+        feed(mut d, CALL_CLOSE, ignore_text)?
+        assert (try complete(d)).is_err()
+        d = decoder(false)
+        assert (try feed(mut d, "data: {\"choices\":[]}{}\n\n", ignore_text)).is_err()
+        assert (try feed(mut d, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\",\"cont\\u0065nt\":\"y\"},\"finish_reason\":null}]}\n\n", ignore_text)).is_err()
+    }
+}
+
+test "OpenAI request preserves encoded messages and gates the tool schema" {
+    let encoded = "[{\"role\":\"user\",\"content\":\"hi\"}]"
+    let plain = request("test\"model", encoded, false)?
+    let plain_json = document(plain.view_of())?
+    assert plain_json.field("model")?.as_str()? == "test\"model"
+    assert std.bytes.to_str(plain_json.field("messages")?.raw()?)? == encoded
+    assert plain_json.get_field("tools")?.is_none()
+    let with_tool = request("test", encoded, true)?
+    let tool_json = document(with_tool.view_of())?
+    assert !tool_json.field("parallel_tool_calls")?.as_bool()?
+    assert tool_json.field("tools")?.index(0)?.field("function")?.field("name")?.as_str()? == TOOL
+    assert (try request("test", "[]{}", true)).is_err()
+    assert (try request("test", "{}", true)).is_err()
+}
