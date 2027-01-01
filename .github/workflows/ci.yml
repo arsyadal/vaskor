@@ -1,0 +1,22 @@
+name: Verify Vaskor
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
+      - run: |
+          blood check
+          blood test
+          blood lint
+          blood build -o ./vaskor
+          python3 tests/acceptance.py ./vaskor

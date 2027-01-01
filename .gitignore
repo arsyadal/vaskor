@@ -7,3 +7,6 @@
 *.o
 *.obj
 /vaskor
+__pycache__/
+.env
+.env.*

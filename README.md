@@ -1,0 +1,37 @@
+# Vaskor
+
+A native coding agent harness written in Blood. The v0.1 preview runs one agent, streams responses, gates a read-only workspace tool, and persists a local session. Swarm and workspace isolation are future work, not current guarantees.
+
+## Build and run offline
+
+Use Blood **0.0.28** and Clang 16+. The package manifest pins the compiler.
+
+```sh
+blood build -o ./vaskor
+./vaskor run "Say hello"
+./vaskor run --allow-list "List the workspace"
+```
+
+The default `mock` provider is deterministic and does not call an AI model or use the network. Pass `--allow-list` to exercise its one built-in tool: it lists up to 64 visible names in the current directory without reading contents or walking subdirectories.
+
+## Run with OpenAI
+
+Set `OPENAI_API_KEY` in your environment, install curl **8.3+**, and choose a model you can access that supports the Chat Completions API. If using `--allow-list`, choose one that also supports function calling through that endpoint.
+
+```sh
+./vaskor run --provider openai --model YOUR_MODEL "Suggest a test plan"
+```
+
+Live mode sends your prompt to OpenAI. With `--allow-list`, it can also send visible names from the current directory once. No shell command, file-reading tool, or workspace write tool is exposed. Model output goes to stdout. A session path is printed to stderr; the JSON record under `~/.vaskor/sessions/` can contain the prompt, response, and tool result. Keep those records private. Interruptions are not automatically resumed.
+
+## Develop
+
+```sh
+blood check
+blood test
+blood lint
+blood build -o ./vaskor
+python3 tests/acceptance.py ./vaskor
+```
+
+The acceptance tests use temporary homes and an offline transport fixture; no API key or network call is needed. See [the v0.1 design](docs/design.md) for the runtime and safety boundaries. Licensed under [MIT](LICENSE).
