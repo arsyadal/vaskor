@@ -2,6 +2,8 @@
 
 Vaskor is a native coding agent harness written in Blood. `vaskor` is its first interface. The first milestone proves one bounded agent run before introducing a daemon, workers, or repository writes.
 
+For later milestones and their exit criteria, see the [roadmap](roadmap.md).
+
 ## Vertical slice
 
 1. `vaskor run <prompt>` starts one run in the current directory. `--provider mock` is the default and runs offline. `--provider openai` explicitly selects the live provider.

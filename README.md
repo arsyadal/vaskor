@@ -34,4 +34,4 @@ blood build -o ./vaskor
 python3 tests/acceptance.py ./vaskor
 ```
 
-The acceptance tests use temporary homes and an offline transport fixture; no API key or network call is needed. See [the v0.1 design](docs/design.md) for the runtime and safety boundaries. Licensed under [MIT](LICENSE).
+The acceptance tests use temporary homes and an offline transport fixture; no API key or network call is needed. See the [v0.1 design](docs/design.md) for the runtime and safety boundaries, and the [v0.1 to v1.0 roadmap](docs/roadmap.md) for planned milestones. Licensed under [MIT](LICENSE).
