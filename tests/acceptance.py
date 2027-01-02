@@ -179,6 +179,84 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(process.returncode, 2, process.stderr)
         self.assertFalse((self.home / ".vaskor").exists())
 
+    def save_mock_session(self):
+        process = self.invoke("run", "--allow-list", 'héllo\n"world"')
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.session(process)
+        record, = self.home.glob(".vaskor/sessions/*/session.json")
+        return record
+
+    def test_session_show_prints_saved_json_offline_without_modifying_it(self):
+        record = self.save_mock_session()
+        original = record.read_bytes()
+        before = record.stat()
+        process = self.invoke("session", "show", record.parent.name)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertEqual(process.stderr, "")
+        self.assertEqual(json.loads(process.stdout), json.loads(original))
+        self.assertFalse(self.requests.exists())
+        self.assertEqual(record.read_bytes(), original)
+        after = record.stat()
+        self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+
+    def test_session_show_rejects_invalid_id_without_writing_state(self):
+        process = self.invoke("session", "show", "../outside")
+        self.assertEqual(process.returncode, 2, process.stderr)
+        self.assertEqual(process.stdout, "")
+        self.assertFalse((self.home / ".vaskor").exists())
+
+    def test_session_show_reports_missing_id_without_writing_state(self):
+        process = self.invoke("session", "show", "01234567-89ab-4def-8123-456789abcdef")
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertEqual(process.stdout, "")
+        self.assertTrue(process.stderr.strip(), "expected a missing-session diagnostic")
+        self.assertFalse((self.home / ".vaskor").exists())
+
+    def test_session_show_refuses_symlinked_record(self):
+        record = self.save_mock_session()
+        target = self.cwd / "outside.json"
+        record.rename(target)
+        record.symlink_to(target)
+        process = self.invoke("session", "show", record.parent.name)
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertEqual(process.stdout, "")
+
+    def test_session_show_refuses_malformed_json(self):
+        record = self.save_mock_session()
+        record.write_bytes(b'{"valid_prefix": true}\nnot JSON\n')
+        process = self.invoke("session", "show", record.parent.name)
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertEqual(process.stdout, "")
+
+    def test_session_show_escapes_terminal_controls_without_changing_values(self):
+        record = self.save_mock_session()
+        payload = json.loads(record.read_text(encoding="utf-8"))
+        payload["response"] = "\x1b[31m\x7f\x9b\u202e"
+        record.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        process = self.invoke("session", "show", record.parent.name)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertTrue(process.stdout.isascii())
+        self.assertNotIn("\x1b", process.stdout)
+        self.assertNotIn("\x7f", process.stdout)
+        self.assertEqual(json.loads(process.stdout), payload)
+
+    def test_session_show_refuses_mismatched_id(self):
+        record = self.save_mock_session()
+        payload = json.loads(record.read_text(encoding="utf-8"))
+        payload["id"] = "01234567-89ab-4def-8123-456789abcdef"
+        record.write_text(json.dumps(payload), encoding="utf-8")
+        process = self.invoke("session", "show", record.parent.name)
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertEqual(process.stdout, "")
+
+    def test_session_show_refuses_oversized_record(self):
+        record = self.save_mock_session()
+        with record.open("r+b") as file:
+            file.truncate(16 * 1024 * 1024 + 1)
+        process = self.invoke("session", "show", record.parent.name)
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertEqual(process.stdout, "")
+
 
 if __name__ == "__main__":
     unittest.main()

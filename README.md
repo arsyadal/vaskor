@@ -14,6 +14,8 @@ blood build -o ./vaskor
 
 The default `mock` provider is deterministic and does not call an AI model or use the network. Pass `--allow-list` to exercise its one built-in tool: it lists up to 64 visible names in the current directory without reading contents or walking subdirectories.
 
+To inspect a saved session, copy the UUID from the `session:` path and pass it to `./vaskor session show UUID`. The command prints formatted JSON to stdout. It does not modify the record, resume the session, or contact a provider.
+
 ## Run with OpenAI
 
 Set `OPENAI_API_KEY` in your environment, install curl **8.3+**, and choose a model you can access that supports the Chat Completions API. If using `--allow-list`, choose one that also supports function calling through that endpoint.
