@@ -1,6 +1,6 @@
 # Vaskor
 
-A native coding agent harness written in Blood. Vaskor runs one agent, streams responses, gates a read-only workspace tool, and persists a local session. The v0.2 preview adds an offline terminal menu. Swarm and workspace isolation are future work, not current guarantees.
+A native coding agent harness written in Blood. Vaskor runs one agent, streams responses, gates a read-only workspace tool, and persists local sessions. The v0.3 preview adds a shared local daemon with event subscription and reconnectable streaming alongside the offline terminal menu. Swarm and workspace isolation are future work, not current guarantees.
 
 ## Build and run offline
 
