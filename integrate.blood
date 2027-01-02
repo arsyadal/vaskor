@@ -1,0 +1,527 @@
+namespace vaskor.integrate
+
+priv const MAX_RECORD_BYTES: u64 = 16777216
+priv const MAX_CHANGE_BYTES: u64 = 1048576
+priv const CHECK_TIMEOUT_NS: u64 = 30_000_000_000
+priv const CRASH_EXIT_CODE: u8 = 99
+
+@derive(std.Json)
+pub struct StagedChange {
+    pub task_id: str,
+    pub rel_path: str,
+    pub staged_path: str,
+    pub bytes: u64,
+}
+
+@derive(std.Json)
+pub struct Checkpoint {
+    pub schema_version: u64 = 1,
+    pub schedule_id: str,
+    pub state: str,
+    pub stage_dir: str = "",
+    pub check_cmd: str = "",
+    pub changes: Vec<StagedChange> = [],
+    pub error: str = "",
+}
+
+priv struct Candidate {
+    task_id: str,
+    rel_path: str,
+    source_path: str,
+}
+
+priv fn read_private_file(path: str, cap: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { std.sys.IoError, vaskor.runtime.Error } {
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close(move file) catch { e => fail e } }
+    let meta = std.sys.Fs.stat_fd(file)?
+    if !(meta.kind is .File) || (meta.mode & 63) != 0 || meta.nlink > 1 {
+        fail vaskor.runtime.Error.PrivateSessionRecord
+    }
+    std.sys.Fs.read_regular_bounded_fd(file, cap)?
+}
+
+priv fn schedule_dir_of(schedule_id: str) -> str
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, vaskor.runtime.Error } {
+    if !vaskor.runtime.is_session_id(schedule_id) { fail vaskor.runtime.Error.InvalidSessionId }
+    let state_dir = vaskor.runtime.private_state(false)?
+    let schedules = std.path.join(state_dir, "schedules")
+    let sched_meta = std.sys.Fs.lstat(schedules)?
+    if !(sched_meta.kind is .Dir) || (sched_meta.mode & 63) != 0 { fail vaskor.runtime.Error.StateDirectory }
+    let dir = std.path.join(schedules, schedule_id)
+    let dir_meta = std.sys.Fs.lstat(dir)?
+    if !(dir_meta.kind is .Dir) || (dir_meta.mode & 63) != 0 { fail vaskor.runtime.Error.StateDirectory }
+    dir
+}
+
+priv fn load_schedule(schedule_dir: str, schedule_id: str) -> vaskor.scheduler.ScheduleReport
+    needs { std.sys.Fs } fails { std.sys.IoError, vaskor.runtime.Error } {
+    let bytes = read_private_file(std.path.join(schedule_dir, "schedule.json"), MAX_RECORD_BYTES)?
+    let raw = bytes.to_str() catch { std.Malformed { .. } => fail vaskor.runtime.Error.InvalidSessionRecord }
+    let report = std.json.decode<vaskor.scheduler.ScheduleReport>(raw) catch {
+        std.json.Bad { .. } => fail vaskor.runtime.Error.InvalidSessionRecord,
+    }
+    if report.schema_version != 1 || report.id != schedule_id {
+        fail vaskor.runtime.Error.InvalidSessionRecord
+    }
+    report
+}
+
+priv fn load_checkpoint(path: str, schedule_id: str) -> Option<Checkpoint>
+    needs { std.sys.Fs } fails { std.sys.IoError, vaskor.runtime.Error } {
+    if !std.sys.Fs.exists(path)? { return .None }
+    let bytes = read_private_file(path, MAX_RECORD_BYTES)?
+    let raw = bytes.to_str() catch { std.Malformed { .. } => fail vaskor.runtime.Error.InvalidSessionRecord }
+    let cp = std.json.decode<Checkpoint>(raw) catch {
+        std.json.Bad { .. } => fail vaskor.runtime.Error.InvalidSessionRecord,
+    }
+    if cp.schema_version != 1 || cp.schedule_id != schedule_id {
+        fail vaskor.runtime.Error.InvalidSessionRecord
+    }
+    .Some(cp)
+}
+
+priv fn format_checkpoint(cp: Checkpoint) -> str {
+    let raw = std.json.encode(cp)
+    std.json.format_pretty_with(raw, std.json.PrettyOptions { escape_non_ascii: true }) catch {
+        std.json.Bad { .. } => raw,
+    }
+}
+
+priv fn save_checkpoint(path: str, cp: Checkpoint) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = "${format_checkpoint(cp)}\n"
+    std.sys.write_text(path, text)?
+}
+
+priv fn should_crash_after(phase: str) -> bool needs { std.sys.Env } {
+    let .Some(target) = std.sys.Env.var_non_empty("VASKOR_CRASH_AFTER_PHASE") else { return false }
+    target == phase
+}
+
+priv fn collect_candidates(report: vaskor.scheduler.ScheduleReport) -> Result<Vec<Candidate>, str> {
+    let seen = Map.new<str, str>()
+    let out: Vec<Candidate> = []
+    for task in report.tasks {
+        if task.status != "completed" || task.rel_path.is_empty() { continue }
+        if !vaskor.scheduler.is_safe_rel_path(task.rel_path) {
+            return .Err("unsafe candidate path in task ${task.id}")
+        }
+        if seen.lookup(task.rel_path) is .Some(first_task) {
+            return .Err("conflict on ${task.rel_path} between $first_task and ${task.id}")
+        }
+        seen.insert(task.rel_path.clone(), task.id.clone())
+        let src = std.path.join(task.workspace, task.rel_path)
+        out.push(Candidate { task_id: task.id.clone(), rel_path: task.rel_path.clone(), source_path: src })
+    }
+    .Ok(out)
+}
+
+priv fn run_stage_check(stage_dir: str, check_cmd: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.argv_command([
+        "/bin/sh", "-c", "cd \"$1\" && shift && exec /bin/sh -c \"$1\"", "vaskor-check", stage_dir.clone(), check_cmd.clone(),
+    ])
+    std.sys.timeout(mut cmd, CHECK_TIMEOUT_NS)
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return false,
+    }
+    true
+}
+
+priv fn publish_staged(changes: Vec<StagedChange>) needs { std.sys.Fs } fails { std.sys.IoError, vaskor.runtime.Error } {
+    for change in changes {
+        let bytes = read_private_file(change.staged_path, MAX_CHANGE_BYTES)?
+        vaskor.scheduler.ensure_rel_parents(".", change.rel_path)?
+        std.sys.Fs.write_atomic(change.rel_path, bytes.view_of())?
+    }
+}
+
+priv fn parse_integrate_args(args: Vec<str>) -> Option<(str, str)> {
+    if args.len() == 3 {
+        return .Some((args[2].clone(), ""))
+    }
+    if args.len() == 5 && args[2] == "--check" {
+        if args[3].trim().is_empty() || args[3].len() > 4096 { return .None }
+        return .Some((args[4].clone(), args[3].clone()))
+    }
+    .None
+}
+
+priv fn emit_checkpoint(path: str, cp: Checkpoint) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("integration: ${vaskor.runtime.terminal_text(path)}")
+    (try std.sys.Stdio.write_out("${format_checkpoint(cp)}\n")).is_ok()
+}
+
+priv fn integrate_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let .Some((schedule_id, check_cmd)) = parse_integrate_args(args) else {
+        std.sys.Stdio.eprintln("Usage: vaskor schedule integrate [--check CMD] SCHEDULE_ID")
+        return 2
+    }
+    let schedule_dir = schedule_dir_of(schedule_id) catch {
+        vaskor.runtime.Error.InvalidSessionId => {
+            std.sys.Stdio.eprintln("vaskor: invalid schedule ID (expected a lowercase UUID v4)")
+            return 2
+        },
+        std.sys.IoError { kind: .NotFound, .. } => {
+            std.sys.Stdio.eprintln("vaskor: schedule not found")
+            return 1
+        },
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vaskor: could not access schedule directory")
+            return 1
+        },
+        e => {
+            std.sys.Stdio.eprintln("vaskor: ${vaskor.runtime.describe(e)}")
+            return 1
+        },
+    }
+    let cp_path = std.path.join(schedule_dir, "integration.json")
+    let existing = load_checkpoint(cp_path, schedule_id) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vaskor: could not read integration checkpoint")
+            return 1
+        },
+        e => {
+            std.sys.Stdio.eprintln("vaskor: ${vaskor.runtime.describe(e)}")
+            return 1
+        },
+    }
+    if existing is .Some(prev) {
+        if prev.state == "committed" || prev.state == "resolved_committed" {
+            std.sys.Stdio.eprintln("vaskor: schedule $schedule_id is already integrated (refusing to replay)")
+            return 1
+        }
+        if prev.state == "aborted" {
+            std.sys.Stdio.eprintln("vaskor: schedule $schedule_id integration was aborted")
+            return 1
+        }
+        if prev.state == "publishing" {
+            prev.state = "uncertain"
+            prev.error = "interrupted during publish; explicit resolution required"
+            save_checkpoint(cp_path, prev) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("vaskor: could not update uncertain integration checkpoint")
+                    return 1
+                },
+            }
+        }
+        std.sys.Stdio.eprintln("vaskor: integration checkpoint for $schedule_id is in state '${prev.state}' and requires explicit resolution (use vaskor schedule resolve $schedule_id --abort|--commit)")
+        let _ = emit_checkpoint(cp_path, prev)
+        return 1
+    }
+
+    let report = load_schedule(schedule_dir, schedule_id) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vaskor: could not read schedule.json")
+            return 1
+        },
+        e => {
+            std.sys.Stdio.eprintln("vaskor: ${vaskor.runtime.describe(e)}")
+            return 1
+        },
+    }
+    if report.status != "completed" {
+        std.sys.Stdio.eprintln("vaskor: cannot integrate incomplete schedule $schedule_id")
+        return 1
+    }
+
+    let candidates = match collect_candidates(report) {
+        .Ok(list) => list,
+        .Err(reason) => {
+            let failed_cp = Checkpoint {
+                schedule_id: schedule_id.clone(),
+                state: "failed",
+                check_cmd: check_cmd.clone(),
+                error: reason.clone(),
+            }
+            save_checkpoint(cp_path, failed_cp) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("vaskor: could not persist failed integration checkpoint")
+                    return 1
+                },
+            }
+            std.sys.Stdio.eprintln("vaskor: ${vaskor.runtime.terminal_text(reason)}")
+            let _ = emit_checkpoint(cp_path, failed_cp)
+            return 1
+        },
+    }
+
+    let stage_dir = std.path.join(schedule_dir, "stage")
+    let staged_changes: Vec<StagedChange> = []
+    let stage_err: Option<str> = try {
+        std.sys.Fs.create_dir_mode(stage_dir, 448)?
+        vaskor.scheduler.snapshot_workspace(stage_dir)?
+        for cand in candidates {
+            let bytes = read_private_file(cand.source_path, MAX_CHANGE_BYTES)?
+            let len = bytes.len()
+            vaskor.scheduler.ensure_rel_parents(stage_dir, cand.rel_path)?
+            let dst = std.path.join(stage_dir, cand.rel_path)
+            std.sys.Fs.write(dst, std.bytes.Bytes.into_vec(move bytes))?
+            staged_changes.push(StagedChange {
+                task_id: cand.task_id.clone(),
+                rel_path: cand.rel_path.clone(),
+                staged_path: dst,
+                bytes: len,
+            })
+        }
+        .None
+    } catch {
+        std.sys.IoError { .. } => .Some("could not stage worker changes"),
+        e => .Some(vaskor.runtime.describe(e)),
+    }
+    if stage_err is .Some(msg) {
+        let failed_cp = Checkpoint {
+            schedule_id: schedule_id.clone(),
+            state: "failed",
+            stage_dir: stage_dir,
+            check_cmd: check_cmd,
+            error: msg.clone(),
+        }
+        let saved = (try save_checkpoint(cp_path, failed_cp)).is_ok()
+        let _ = saved
+        std.sys.Stdio.eprintln("vaskor: ${vaskor.runtime.terminal_text(msg)}")
+        return 1
+    }
+
+    let cp = Checkpoint {
+        schedule_id: schedule_id.clone(),
+        state: "staging",
+        stage_dir: stage_dir.clone(),
+        check_cmd: check_cmd.clone(),
+        changes: staged_changes,
+    }
+    save_checkpoint(cp_path, cp) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vaskor: could not persist staging checkpoint")
+            return 1
+        },
+    }
+    if should_crash_after("staging") {
+        std.sys.Stdio.eprintln("vaskor: crash injected after staging")
+        return CRASH_EXIT_CODE
+    }
+
+    if !check_cmd.is_empty() && !run_stage_check(stage_dir, check_cmd) {
+        cp.state = "failed"
+        cp.error = "validation check failed in staging workspace"
+        save_checkpoint(cp_path, cp) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("vaskor: could not persist failed validation checkpoint")
+                return 1
+            },
+        }
+        std.sys.Stdio.eprintln("vaskor: validation check failed in staging workspace")
+        let _ = emit_checkpoint(cp_path, cp)
+        return 1
+    }
+
+    cp.state = "validated"
+    save_checkpoint(cp_path, cp) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vaskor: could not persist validated checkpoint")
+            return 1
+        },
+    }
+    if should_crash_after("validated") {
+        std.sys.Stdio.eprintln("vaskor: crash injected after validated")
+        return CRASH_EXIT_CODE
+    }
+
+    cp.state = "publishing"
+    save_checkpoint(cp_path, cp) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vaskor: could not persist publishing checkpoint")
+            return 1
+        },
+    }
+    if should_crash_after("publishing") {
+        std.sys.Stdio.eprintln("vaskor: crash injected after publishing checkpoint")
+        return CRASH_EXIT_CODE
+    }
+
+    let pub_err: Option<str> = try {
+        publish_staged(cp.changes)?
+        .None
+    } catch {
+        std.sys.IoError { .. } => .Some("publish failed; workspace state is uncertain"),
+        e => .Some(vaskor.runtime.describe(e)),
+    }
+    if pub_err is .Some(msg) {
+        cp.state = "uncertain"
+        cp.error = msg.clone()
+        let saved = (try save_checkpoint(cp_path, cp)).is_ok()
+        let _ = saved
+        std.sys.Stdio.eprintln("vaskor: ${vaskor.runtime.terminal_text(msg)}")
+        let _ = emit_checkpoint(cp_path, cp)
+        return 1
+    }
+
+    cp.state = "committed"
+    save_checkpoint(cp_path, cp) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vaskor: could not persist committed checkpoint")
+            return 1
+        },
+    }
+    if !emit_checkpoint(cp_path, cp) { return 1 }
+    0
+}
+
+priv fn status_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 3 {
+        std.sys.Stdio.eprintln("Usage: vaskor schedule status SCHEDULE_ID")
+        return 2
+    }
+    let schedule_id = args[2]
+    let schedule_dir = schedule_dir_of(schedule_id) catch {
+        vaskor.runtime.Error.InvalidSessionId => {
+            std.sys.Stdio.eprintln("vaskor: invalid schedule ID (expected a lowercase UUID v4)")
+            return 2
+        },
+        std.sys.IoError { kind: .NotFound, .. } => {
+            std.sys.Stdio.eprintln("vaskor: schedule not found")
+            return 1
+        },
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vaskor: could not access schedule directory")
+            return 1
+        },
+        e => {
+            std.sys.Stdio.eprintln("vaskor: ${vaskor.runtime.describe(e)}")
+            return 1
+        },
+    }
+    let cp_path = std.path.join(schedule_dir, "integration.json")
+    let existing = load_checkpoint(cp_path, schedule_id) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vaskor: could not read integration checkpoint")
+            return 1
+        },
+        e => {
+            std.sys.Stdio.eprintln("vaskor: ${vaskor.runtime.describe(e)}")
+            return 1
+        },
+    }
+    let .Some(cp) = existing else {
+        std.sys.Stdio.eprintln("vaskor: no integration checkpoint for $schedule_id")
+        return 1
+    }
+    if !emit_checkpoint(cp_path, cp) { return 1 }
+    0
+}
+
+priv fn resolve_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 4 || (args[3] != "--abort" && args[3] != "--commit") {
+        std.sys.Stdio.eprintln("Usage: vaskor schedule resolve SCHEDULE_ID --abort|--commit")
+        return 2
+    }
+    let schedule_id = args[2]
+    let action = args[3]
+    let schedule_dir = schedule_dir_of(schedule_id) catch {
+        vaskor.runtime.Error.InvalidSessionId => {
+            std.sys.Stdio.eprintln("vaskor: invalid schedule ID (expected a lowercase UUID v4)")
+            return 2
+        },
+        std.sys.IoError { kind: .NotFound, .. } => {
+            std.sys.Stdio.eprintln("vaskor: schedule not found")
+            return 1
+        },
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vaskor: could not access schedule directory")
+            return 1
+        },
+        e => {
+            std.sys.Stdio.eprintln("vaskor: ${vaskor.runtime.describe(e)}")
+            return 1
+        },
+    }
+    let cp_path = std.path.join(schedule_dir, "integration.json")
+    let existing = load_checkpoint(cp_path, schedule_id) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vaskor: could not read integration checkpoint")
+            return 1
+        },
+        e => {
+            std.sys.Stdio.eprintln("vaskor: ${vaskor.runtime.describe(e)}")
+            return 1
+        },
+    }
+    let .Some(cp) = existing else {
+        std.sys.Stdio.eprintln("vaskor: no integration checkpoint for $schedule_id")
+        return 1
+    }
+    if cp.state == "committed" || cp.state == "resolved_committed" || cp.state == "aborted" {
+        std.sys.Stdio.eprintln("vaskor: checkpoint is already in terminal state '${cp.state}'")
+        return 1
+    }
+    if action == "--abort" {
+        cp.state = "aborted"
+        cp.error = "explicitly aborted by operator"
+    } else {
+        let pub_err: Option<str> = try {
+            publish_staged(cp.changes)?
+            .None
+        } catch {
+            std.sys.IoError { .. } => .Some("explicit commit failed to publish staged changes"),
+            e => .Some(vaskor.runtime.describe(e)),
+        }
+        if pub_err is .Some(msg) {
+            cp.state = "uncertain"
+            cp.error = msg.clone()
+            save_checkpoint(cp_path, cp) catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("vaskor: could not persist uncertain checkpoint"),
+            }
+            std.sys.Stdio.eprintln("vaskor: ${vaskor.runtime.terminal_text(msg)}")
+            return 1
+        }
+        cp.state = "resolved_committed"
+        cp.error = ""
+    }
+    save_checkpoint(cp_path, cp) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vaskor: could not persist resolved checkpoint")
+            return 1
+        },
+    }
+    if !emit_checkpoint(cp_path, cp) { return 1 }
+    0
+}
+
+pub fn command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    match args[1] {
+        "integrate" => integrate_command(args),
+        "status" => status_command(args),
+        "resolve" => resolve_command(args),
+        _ => {
+            std.sys.Stdio.eprintln(vaskor.scheduler.HELP)
+            2
+        },
+    }
+}
+
+test "integration candidate collector detects same-path conflicts" {
+    let report = vaskor.scheduler.ScheduleReport {
+        id: "12345678-1234-4234-8234-123456789abc",
+        max_workers: 2,
+        max_observed_concurrency: 2,
+        status: "completed",
+        tasks: [
+            vaskor.scheduler.TaskOutcome { id: "a", status: "completed", workspace: "/tmp/a", rel_path: "same.txt" },
+            vaskor.scheduler.TaskOutcome { id: "b", status: "completed", workspace: "/tmp/b", rel_path: "same.txt" },
+        ],
+        events: [],
+    }
+    assert collect_candidates(report).is_err()
+    let clean = vaskor.scheduler.ScheduleReport {
+        id: "12345678-1234-4234-8234-123456789abc",
+        max_workers: 2,
+        max_observed_concurrency: 2,
+        status: "completed",
+        tasks: [
+            vaskor.scheduler.TaskOutcome { id: "a", status: "completed", workspace: "/tmp/a", rel_path: "a.txt" },
+            vaskor.scheduler.TaskOutcome { id: "b", status: "completed", workspace: "/tmp/b", rel_path: "b.txt" },
+        ],
+        events: [],
+    }
+    let list = collect_candidates(clean)
+    assert list is .Ok(items) && items.len() == 2
+}

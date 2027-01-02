@@ -1,6 +1,6 @@
 namespace vaskor
 
-priv const VERSION: str = "0.4.0"
+priv const VERSION: str = "0.5.0"
 priv const HELP: str = "\nUsage:\n  vaskor run [--provider mock|openai] [--model MODEL] [--allow-list] [--] PROMPT\n  vaskor session show ID\n  vaskor tui\n  vaskor daemon --help\n  vaskor schedule --help\n  vaskor --help\n  vaskor --version\n\nThe default provider is offline mock. OpenAI needs --model and OPENAI_API_KEY.\n--allow-list lets the provider request visible workspace names once.\n"
 
 priv struct Config {

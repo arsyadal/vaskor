@@ -1,6 +1,6 @@
 # Vaskor
 
-A native coding agent harness written in Blood. Vaskor runs one agent, streams responses, gates a read-only workspace tool, persists local sessions, runs a shared local daemon with reconnectable event streaming (v0.3), and executes bounded multi-agent schedules in isolated worker workspaces (v0.4). Transactional integration (v0.5) and v1.0 production readiness are next on the roadmap.
+A native coding agent harness written in Blood. Vaskor runs one agent, streams responses, gates a read-only workspace tool, persists local sessions, runs a shared local daemon with reconnectable event streaming (v0.3), executes bounded multi-agent schedules in isolated worker workspaces (v0.4), and integrates worker outputs transactionally with durable checkpoints and explicit crash recovery (v0.5). v1.0 production readiness is next on the roadmap.
 
 ## Build and run offline
 
@@ -42,13 +42,16 @@ session_id=$(./vaskor daemon submit "Say hello offline")
 
 Submission is offline and the daemon owns the accepted run after the client disconnects. `daemon attach [--after SEQ] ID` subscribes to an active or completed session's event stream without re-running the model or tools; detaching leaves an active run intact. This experiment does not run live providers or tools and does not survive the daemon itself crashing. See the [daemon protocol](docs/daemon.md) for details.
 
-## Run a bounded multi-agent schedule (v0.4)
+## Run a bounded multi-agent schedule and integrate transactionally (v0.4–v0.5)
 
 ```sh
 ./vaskor schedule run --max-workers 2 workload.json
+./vaskor schedule integrate --check "true" SCHEDULE_ID
+./vaskor schedule status SCHEDULE_ID
+./vaskor schedule resolve SCHEDULE_ID --abort
 ```
 
-Each task runs in its own private isolated workspace under `~/.vaskor/schedules/<id>/workspaces/<task>/` without modifying the main checkout. Dependencies are enforced in topological order, cancellations propagate to dependents, and all scheduling decisions are written to `schedule.json`. See [docs/schedule.md](docs/schedule.md).
+Each task runs in its own private isolated workspace under `~/.vaskor/schedules/<id>/workspaces/<task>/` without modifying the main checkout. `schedule integrate` stages non-conflicting worker changes, validates `--check` inside staging, records atomic checkpoints in `integration.json`, and requires explicit `schedule resolve` after any interrupted or uncertain publish. See [docs/schedule.md](docs/schedule.md) and [docs/integration.md](docs/integration.md).
 
 ## Develop
 
@@ -60,6 +63,7 @@ blood build -o ./vaskor
 python3 tests/acceptance.py ./vaskor
 python3 tests/daemon_acceptance.py ./vaskor
 python3 tests/schedule_acceptance.py ./vaskor
+python3 tests/integration_acceptance.py ./vaskor
 ```
 
 The acceptance tests use temporary homes and an offline transport fixture; no API key or network call is needed. See the [v0.1 design](docs/design.md) for the runtime and safety boundaries, and the [v0.1 to v1.0 roadmap](docs/roadmap.md) for planned milestones. Licensed under [MIT](LICENSE).
