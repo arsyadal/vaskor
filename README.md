@@ -1,6 +1,6 @@
 # Vaskor
 
-A native coding agent harness written in Blood. Vaskor runs one agent, streams responses, gates a read-only workspace tool, and persists local sessions. The v0.3 preview adds a shared local daemon with event subscription and reconnectable streaming alongside the offline terminal menu. Swarm and workspace isolation are future work, not current guarantees.
+A native coding agent harness written in Blood. Vaskor runs one agent, streams responses, gates a read-only workspace tool, persists local sessions, runs a shared local daemon with reconnectable event streaming (v0.3), and executes bounded multi-agent schedules in isolated worker workspaces (v0.4). Transactional integration (v0.5) and v1.0 production readiness are next on the roadmap.
 
 ## Build and run offline
 
@@ -42,6 +42,14 @@ session_id=$(./vaskor daemon submit "Say hello offline")
 
 Submission is offline and the daemon owns the accepted run after the client disconnects. `daemon attach [--after SEQ] ID` subscribes to an active or completed session's event stream without re-running the model or tools; detaching leaves an active run intact. This experiment does not run live providers or tools and does not survive the daemon itself crashing. See the [daemon protocol](docs/daemon.md) for details.
 
+## Run a bounded multi-agent schedule (v0.4)
+
+```sh
+./vaskor schedule run --max-workers 2 workload.json
+```
+
+Each task runs in its own private isolated workspace under `~/.vaskor/schedules/<id>/workspaces/<task>/` without modifying the main checkout. Dependencies are enforced in topological order, cancellations propagate to dependents, and all scheduling decisions are written to `schedule.json`. See [docs/schedule.md](docs/schedule.md).
+
 ## Develop
 
 ```sh
@@ -51,6 +59,7 @@ blood lint
 blood build -o ./vaskor
 python3 tests/acceptance.py ./vaskor
 python3 tests/daemon_acceptance.py ./vaskor
+python3 tests/schedule_acceptance.py ./vaskor
 ```
 
 The acceptance tests use temporary homes and an offline transport fixture; no API key or network call is needed. See the [v0.1 design](docs/design.md) for the runtime and safety boundaries, and the [v0.1 to v1.0 roadmap](docs/roadmap.md) for planned milestones. Licensed under [MIT](LICENSE).
