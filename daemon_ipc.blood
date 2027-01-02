@@ -24,6 +24,68 @@ pub fn endpoint(create: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { s
     "$state/daemon.sock"
 }
 
+/// Buffered reader for multiple newline-terminated frames on a single stream socket.
+pub struct FrameReader {
+    buf: std.bytes.Bytes,
+    offset: u64,
+}
+
+pub fn new_reader() -> FrameReader {
+    FrameReader { buf: std.bytes.Bytes.new(), offset: 0 }
+}
+
+priv fn take_buffered_frame(mut reader: FrameReader, cap: u64) -> Option<str> fails { Error } {
+    let total = reader.buf.len()
+    if reader.offset >= total { return .None }
+    let view = reader.buf.view_of()
+    let end = std.bytes.find_byte(view, reader.offset, total, '\n')
+    let frame_len = end - reader.offset
+    if frame_len > cap { fail Error.Oversize }
+    if end == total { return .None }
+    let line = std.text.from_utf8_slice(view[reader.offset..end]) catch {
+        std.Malformed { .. } => fail Error.InvalidUtf8,
+    }
+    reader.offset = end + 1
+    if reader.offset == total {
+        reader.buf.clear()
+        reader.offset = 0
+    }
+    .Some(line)
+}
+
+priv fn compact_reader(mut reader: FrameReader) {
+    if reader.offset == 0 { return }
+    let rest = std.bytes.Bytes.new()
+    if reader.offset < reader.buf.len() {
+        rest.push_bytes(reader.buf.view_of()[reader.offset..reader.buf.len()])
+    }
+    reader.buf = rest
+    reader.offset = 0
+}
+
+/// Reads the next newline-terminated frame using a persistent buffer, with a timeout in nanoseconds.
+pub fn read_next(mut reader: FrameReader, fd: std.os.Fd, cap: u64, budget_ns: u64) -> str
+    needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno, Error } {
+    if take_buffered_frame(mut reader, cap)? is .Some(line) { return line }
+    compact_reader(mut reader)
+    let start = std.sys.Clock.now()
+    let chunk: [u8; 4096] = [0; 4096]
+    loop {
+        let elapsed = std.sys.Clock.now() - start
+        if elapsed >= budget_ns { fail Error.Timeout }
+        let left = budget_ns - elapsed
+        let ms = (1 + (left - 1) / 1_000_000).to_i32()
+        let ready = std.os.term_poll(fd.borrow().raw_fd(), std.os.POLLIN, ms)
+        if ready == 0 { fail Error.Timeout }
+        if ready == -std.os.EINTR { continue }
+        if ready < 0 { fail std.os.Errno { code: -ready } }
+        let n = std.os.recv(fd, mut chunk[0..4096])?
+        if n == 0 { fail Error.Truncated }
+        reader.buf.push_bytes(chunk[0..n])
+        if take_buffered_frame(mut reader, cap)? is .Some(line) { return line }
+    }
+}
+
 /// Reads the first newline-terminated frame from an exclusively owned connection.
 /// The byte cap excludes LF. The caller must not reuse the connection for another request.
 pub fn read(fd: std.os.Fd, cap: u64) -> str needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno, Error } {
@@ -123,5 +185,21 @@ test "daemon IPC times out incomplete frames and rejects multiline writes" {
         std.os.send_all(sender, b"partial")?
         let timed_out = try { let _ = read_with_budget(receiver, 32, 10_000_000)?; false } catch { Error.Timeout => true, _ => ? }
         assert timed_out
+    }
+}
+
+test "daemon IPC FrameReader preserves multiple frames received together" {
+    provide { std.os.Libc, std.sys.Clock.Live } {
+        let (sender, receiver) = std.os.unix_pair()?
+        defer std.os.close(move sender) ?? ()
+        defer std.os.close(move receiver) ?? ()
+        std.os.send_all(sender, "first\nsecond\ncafé\n")?
+        let reader = new_reader()
+        assert read_next(mut reader, receiver, 16, 1_000_000_000)? == "first"
+        assert read_next(mut reader, receiver, 16, 1_000_000_000)? == "second"
+        assert read_next(mut reader, receiver, 16, 1_000_000_000)? == "café"
+        std.os.send_all(sender, b"toolong\n")?
+        let oversize = try { let _ = read_next(mut reader, receiver, 4, 1_000_000_000)?; false } catch { Error.Oversize => true, _ => ? }
+        assert oversize
     }
 }

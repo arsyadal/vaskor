@@ -36,9 +36,10 @@ class DaemonAcceptance(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
-    def start_server(self):
+    def start_server(self, extra_env=None):
+        env = {**self.env, **(extra_env or {})}
         server = subprocess.Popen([BINARY, "daemon", "serve"], cwd=self.home,
-                                  env=self.env, stdin=subprocess.DEVNULL,
+                                  env=env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   text=True, encoding="utf-8")
         self.addCleanup(self.reap, server)
@@ -78,15 +79,45 @@ class DaemonAcceptance(unittest.TestCase):
             raise
         return peer
 
+    def read_frame(self, wire):
+        line = wire.readline(131072)
+        self.assertTrue(line.endswith(b"\n"), f"missing newline in frame: {line!r}")
+        return json.loads(line)
+
     def read_reply(self, peer):
         with peer.makefile("rb") as wire:
-            line = wire.readline(65536)
-        self.assertTrue(line.endswith(b"\n"), f"missing newline in reply: {line!r}")
-        result = json.loads(line)
+            result = self.read_frame(wire)
         self.assertEqual(set(result), {"version", "ok", "id", "error"})
         self.assertIs(type(result["version"]), int)
         self.assertEqual(result["version"], 1)
         return result
+
+    def assert_event_shape(self, event):
+        self.assertEqual(set(event), {"version", "seq", "event", "text", "status", "error"})
+        self.assertEqual(event["version"], 1)
+        self.assertIs(type(event["seq"]), int)
+        self.assertGreater(event["seq"], 0)
+        return event
+
+    def subscribe_all(self, session_id, after=None):
+        req = {"version": 1, "op": "subscribe", "id": session_id}
+        if after is not None:
+            req["after"] = after
+        with self.connect() as peer:
+            peer.sendall(json.dumps(req).encode("utf-8") + b"\n")
+            with peer.makefile("rb") as wire:
+                reply = self.read_frame(wire)
+                self.assertEqual(set(reply), {"version", "ok", "id", "error"})
+                if not reply["ok"]:
+                    return reply, []
+                events = []
+                while True:
+                    ev = self.assert_event_shape(self.read_frame(wire))
+                    events.append(ev)
+                    if ev["event"] == "done":
+                        break
+                self.assertEqual(wire.read(1), b"")
+                return reply, events
 
     def request(self, **request):
         with self.connect() as peer:
@@ -181,6 +212,125 @@ class DaemonAcceptance(unittest.TestCase):
         records = self.session_records()
         self.assertEqual(len(records), 1, records)
         self.assert_completed(self.assert_uuid(records[0].parent.name), "disconnected")
+
+    def test_live_subscribe_detach_mid_stream_and_reconnect_with_cursor(self):
+        server = self.start_server({"VASKOR_DAEMON_CHUNK_DELAY_MS": "60"})
+        daemon_id = self.cli_ping()
+        session_id = self.assert_uuid(
+            self.successful_cli("daemon", "submit", "stream me").removesuffix("\n")
+        )
+
+        # Attach while the run is actively streaming, read only the first chunk, then disconnect.
+        with self.connect() as peer:
+            peer.sendall(json.dumps({"version": 1, "op": "subscribe", "id": session_id}).encode("utf-8") + b"\n")
+            with peer.makefile("rb") as wire:
+                reply = self.read_frame(wire)
+                self.assertEqual(self.assert_success(reply), session_id)
+                first = self.assert_event_shape(self.read_frame(wire))
+        self.assertEqual(first["event"], "chunk")
+        self.assertEqual(first["seq"], 1)
+        self.assertEqual(first["text"], "[mock] ")
+
+        # Daemon remains responsive to other clients while the run is still active.
+        self.assertEqual(self.cli_ping(), daemon_id)
+
+        # Reconnect with cursor after=1 via CLI attach; should receive only remaining chunks.
+        rest_output = self.successful_cli("daemon", "attach", "--after", "1", session_id)
+        self.assertEqual(rest_output, "Received: stream me\n")
+        self.assertEqual(first["text"] + rest_output, "[mock] Received: stream me\n")
+
+        # Reconnect after completion with after=1 via raw protocol; no replay or new session.
+        reply, events = self.subscribe_all(session_id, after=1)
+        self.assertEqual(self.assert_success(reply), session_id)
+        self.assertEqual([e["seq"] for e in events], [2, 3, 4, 5])
+        self.assertEqual("".join(e["text"] for e in events if e["event"] == "chunk"), "Received: stream me\n")
+        self.assertEqual(events[-1]["event"], "done")
+        self.assertEqual(events[-1]["status"], "completed")
+
+        # Reconnect with after >= final seq still yields a clean terminal done event without chunks.
+        reply_end, events_end = self.subscribe_all(session_id, after=5)
+        self.assertEqual(self.assert_success(reply_end), session_id)
+        self.assertEqual(len(events_end), 1)
+        self.assertEqual(events_end[0]["event"], "done")
+        self.assertEqual(events_end[0]["status"], "completed")
+
+        self.stop_server(server)
+        self.assertEqual(len(self.session_records()), 1)
+        self.assert_completed(session_id, "stream me")
+
+    def test_attach_completed_session_across_daemon_restart_without_replay(self):
+        server = self.start_server()
+        session_id = self.assert_uuid(
+            self.successful_cli("daemon", "submit", "persisted \x1b[31mred").removesuffix("\n")
+        )
+        first_attach = self.successful_cli("daemon", "attach", session_id)
+        self.assertEqual(first_attach, "[mock] Received: persisted \ufffd[31mred\n")
+        self.stop_server(server)
+
+        record_path = self.state / "sessions" / session_id / "session.json"
+        before_bytes = record_path.read_bytes()
+        before_stat = record_path.stat()
+
+        # Start a fresh daemon instance; attaching reads persisted output without re-running.
+        restarted = self.start_server()
+        second_attach = self.successful_cli("daemon", "attach", session_id)
+        self.assertEqual(second_attach, "[mock] Received: persisted \ufffd[31mred\n")
+        reply, events = self.subscribe_all(session_id)
+        self.assertEqual(self.assert_success(reply), session_id)
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0]["event"], "chunk")
+        self.assertEqual(events[0]["text"], "[mock] Received: persisted \x1b[31mred\n")
+        self.assertEqual(events[1]["event"], "done")
+        self.assertEqual(events[1]["status"], "completed")
+        self.stop_server(restarted)
+
+        self.assertEqual(len(self.session_records()), 1)
+        self.assertEqual(record_path.read_bytes(), before_bytes)
+        self.assertEqual(record_path.stat().st_mtime_ns, before_stat.st_mtime_ns)
+
+    def test_subscribe_refuses_unknown_invalid_and_orphaned_in_progress_sessions(self):
+        server = self.start_server()
+
+        # Invalid CLI attach arguments.
+        bad_id = self.invoke("daemon", "attach", "not-a-uuid")
+        self.assertEqual(bad_id.returncode, 2)
+        bad_after = self.invoke("daemon", "attach", "--after", "nope", str(uuid.uuid4()))
+        self.assertEqual(bad_after.returncode, 2)
+
+        # Unknown session UUID.
+        missing_id = str(uuid.uuid4())
+        missing = self.invoke("daemon", "attach", missing_id)
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("not found", missing.stderr)
+
+        # Orphaned in_progress session on disk must never be auto-replayed.
+        orphan_id = str(uuid.uuid4())
+        sessions_dir = self.state / "sessions"
+        sessions_dir.mkdir(mode=0o700, exist_ok=True)
+        orphan_dir = sessions_dir / orphan_id
+        orphan_dir.mkdir(mode=0o700)
+        orphan_path = orphan_dir / "session.json"
+        orphan_record = {
+            "schema_version": 1,
+            "id": orphan_id,
+            "status": "in_progress",
+            "provider": "mock",
+            "model": "",
+            "prompt": "interrupted",
+            "response": "",
+            "tool_result": None,
+            "error": None,
+        }
+        orphan_path.write_text(json.dumps(orphan_record) + "\n", encoding="utf-8")
+        os.chmod(orphan_path, 0o600)
+
+        reply, events = self.subscribe_all(orphan_id)
+        self.assertIs(reply["ok"], False, reply)
+        self.assertEqual(events, [])
+        self.assertIn("not active", reply["error"])
+        self.assertEqual(json.loads(orphan_path.read_text(encoding="utf-8"))["status"], "in_progress")
+
+        self.stop_server(server)
 
 
 if __name__ == "__main__":

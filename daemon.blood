@@ -1,8 +1,13 @@
 namespace vaskor.daemon
 
-pub const HELP: str = "Usage: vaskor daemon serve|ping|stop\n       vaskor daemon submit PROMPT\n"
+pub const HELP: str = "Usage: vaskor daemon serve|ping|stop\n       vaskor daemon submit PROMPT\n       vaskor daemon attach [--after SEQ] ID\n"
 priv const REQUEST_CAP: u64 = 102400
 priv const RESPONSE_CAP: u64 = 4096
+priv const EVENT_CAP: u64 = 102400
+priv const REPLY_TIMEOUT_NS: u64 = 5_000_000_000
+priv const EVENT_TIMEOUT_NS: u64 = 30_000_000_000
+priv const MAX_RETAINED_RUNS: u64 = 256
+priv const MAX_CHUNK_DELAY_MS: u64 = 1000
 
 @derive(std.Json)
 priv struct Request {
@@ -10,6 +15,10 @@ priv struct Request {
     op: str,
     @std.Json(omit_empty)
     prompt: str = "",
+    @std.Json(omit_empty)
+    id: str = "",
+    @std.Json(omit_empty)
+    after: Option<u64> = .None,
 }
 
 @derive(std.Json)
@@ -18,6 +27,48 @@ priv struct Reply {
     ok: bool,
     id: str = "",
     error: str = "",
+}
+
+@derive(std.Json)
+priv struct Event {
+    version: u64 = 1,
+    seq: u64,
+    event: str,
+    text: str = "",
+    status: str = "",
+    error: str = "",
+}
+
+priv struct RunState {
+    events: Vec<Event>,
+    finished: bool,
+}
+
+priv struct DaemonState {
+    runs: Map<str, RunState>,
+    order: Vec<str>,
+    chunk_delay_ms: u64,
+}
+
+priv struct PendingRun {
+    path: str,
+    session: vaskor.runtime.Session,
+}
+
+priv struct SubscribePoll {
+    batch: Vec<Event>,
+    finished: bool,
+}
+
+priv fn clone_event(ev: Event) -> Event {
+    Event {
+        version: ev.version,
+        seq: ev.seq,
+        event: ev.event.clone(),
+        text: ev.text.clone(),
+        status: ev.status.clone(),
+        error: ev.error.clone(),
+    }
 }
 
 priv fn parse(raw: str) -> Option<Request> {
@@ -31,6 +82,8 @@ priv fn parse_request(raw: str) -> Option<Request> fails { std.json.Bad } {
     let version: Option<u64> = .None
     let op: Option<str> = .None
     let prompt: Option<str> = .None
+    let id: Option<str> = .None
+    let after: Option<u64> = .None
     while object.next_field()? is .Some(field) {
         match field.key_str()? {
             "version" => {
@@ -45,70 +98,305 @@ priv fn parse_request(raw: str) -> Option<Request> fails { std.json.Bad } {
                 if prompt.is_some() { return .None }
                 prompt = .Some(field.value.as_str()?)
             },
+            "id" => {
+                if id.is_some() { return .None }
+                id = .Some(field.value.as_str()?)
+            },
+            "after" => {
+                if after.is_some() { return .None }
+                after = .Some(field.value.as_u64()?)
+            },
             _ => return .None,
         }
     }
     if (version ?? 0) != 1 { return .None }
     let .Some(operation) = op else { return .None }
     if operation == "submit" {
+        if id.is_some() || after.is_some() { return .None }
         let .Some(text) = prompt else { return .None }
         if text.trim().is_empty() || text.len() > 16384 { return .None }
         return .Some(Request { op: operation, prompt: text })
     }
-    if prompt.is_some() || (operation != "ping" && operation != "stop") { return .None }
+    if operation == "subscribe" {
+        if prompt.is_some() { return .None }
+        let .Some(session_id) = id else { return .None }
+        if !vaskor.runtime.is_session_id(session_id) { return .None }
+        return .Some(Request { op: operation, id: session_id, after: after })
+    }
+    if prompt.is_some() || id.is_some() || after.is_some() || (operation != "ping" && operation != "stop") {
+        return .None
+    }
     .Some(Request { op: operation })
+}
+
+priv fn mock_chunks(prompt: str) -> Vec<str> {
+    ["[mock] ", "Received: ", prompt.clone(), "\n"]
+}
+
+priv fn events_from_session(session: vaskor.runtime.Session) -> Vec<Event> {
+    let events: Vec<Event> = []
+    let seq: u64 = 0
+    if !session.response.is_empty() {
+        seq += 1
+        events.push(Event { seq: seq, event: "chunk", text: session.response.clone() })
+    }
+    seq += 1
+    let err = if session.error is .Some(msg) { msg.clone() } else { "" }
+    events.push(Event { seq: seq, event: "done", status: session.status.clone(), error: err })
+    events
+}
+
+priv fn parse_chunk_delay_ms() -> u64 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var_non_empty("VASKOR_DAEMON_CHUNK_DELAY_MS") else { return 0 }
+    let parsed = std.num.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return 0,
+    }
+    if parsed > MAX_CHUNK_DELAY_MS { MAX_CHUNK_DELAY_MS } else { parsed }
+}
+
+priv fn write_frame(peer: std.os.Fd, frame: str) -> bool needs { std.os.Libc } {
+    try { vaskor.daemon_ipc.write(peer, frame)?; true } catch {
+        std.os.Errno { .. } => false,
+        e => { let _ = vaskor.daemon_ipc.describe(e); false },
+    }
 }
 
 priv fn reply(peer: std.os.Fd, response: Reply) needs { std.os.Libc } {
     // Once persisted, a job does not depend on whether its client receives this acknowledgement.
-    let sent = try { vaskor.daemon_ipc.write(peer, std.json.encode(response))?; true } catch {
-        std.os.Errno { .. } => false,
-        e => { let _ = vaskor.daemon_ipc.describe(e); false },
-    }
-    let _ = sent
+    let _ = write_frame(peer, std.json.encode(response))
 }
 
-priv fn submit(peer: std.os.Fd, prompt: str)
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+priv fn register_run(state: view std.sync.Shared<std.sync.Mutex<DaemonState>>, id: str) {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        s.runs.insert(id.clone(), RunState { events: [], finished: false })
+        s.order.push(id.clone())
+        if s.runs.len() > MAX_RETAINED_RUNS {
+            let kept: Vec<str> = []
+            let evicted = false
+            for existing in s.order {
+                let drop_this = if !evicted && s.runs.len() > MAX_RETAINED_RUNS {
+                    if s.runs.get_view(existing) is .Some(run) { run.finished } else { true }
+                } else {
+                    false
+                }
+                if drop_this {
+                    let _ = s.runs.remove(existing)
+                    evicted = true
+                } else {
+                    kept.push(existing.clone())
+                }
+            }
+            s.order = kept
+        }
+    }
+}
+
+priv fn append_event(state: view std.sync.Shared<std.sync.Mutex<DaemonState>>, id: str, move ev: Event, done: bool) {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        if s.runs.remove(id) is .Some(run) {
+            run.events.push(move ev)
+            if done { run.finished = true }
+            s.runs.insert(id.clone(), move run)
+        }
+    }
+}
+
+priv fn prepare_submit(
+    peer: std.os.Fd,
+    prompt: str,
+    state_dir: str,
+    state: view std.sync.Shared<std.sync.Mutex<DaemonState>>,
+) -> Option<PendingRun> needs { std.os.Libc, std.sys.Fs, std.sys.Random } {
     let id = vaskor.runtime.new_id() catch {
-        std.os.Errno { .. } => { reply(peer, Reply { ok: false, error: "could not create session ID" }); return },
+        std.os.Errno { .. } => { reply(peer, Reply { ok: false, error: "could not create session ID" }); return .None },
     }
-    let session = vaskor.runtime.Session { id: id, provider: "mock", model: "", prompt: prompt.clone() }
-    let path = vaskor.runtime.start_session(session) catch {
-        std.sys.IoError { .. } => { reply(peer, Reply { ok: false, error: "could not persist a new session" }); return },
-        e => { reply(peer, Reply { ok: false, error: vaskor.runtime.describe(e) }); return },
+    let session = vaskor.runtime.Session { id: id.clone(), provider: "mock", model: "", prompt: prompt.clone() }
+    let path = vaskor.runtime.start_session_in(state_dir, session) catch {
+        std.sys.IoError { .. } => { reply(peer, Reply { ok: false, error: "could not persist a new session" }); return .None },
+        e => { reply(peer, Reply { ok: false, error: vaskor.runtime.describe(e) }); return .None },
     }
+    register_run(state, id)
     reply(peer, Reply { ok: true, id: session.id.clone() })
-    session.response = vaskor.runtime.mock_response(prompt)
+    .Some(PendingRun { path: path, session: session })
+}
+
+priv fn execute_mock_run(
+    pending: PendingRun,
+    state: view std.sync.Shared<std.sync.Mutex<DaemonState>>,
+) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let delay_ms = std.sync.Shared.with_mutex(state) { s => s.chunk_delay_ms }
+    let session = pending.session
+    let chunks = mock_chunks(session.prompt)
+    let response: str = ""
+    let seq: u64 = 0
+    for chunk in chunks {
+        if delay_ms > 0 {
+            let slept = (try std.tasks.sleep(std.time.millis(delay_ms.to_i64()))).is_ok()
+            let _ = slept
+        }
+        seq += 1
+        response.push(chunk)
+        let chunk_event = Event { seq: seq, event: "chunk", text: chunk.clone() }
+        append_event(state, session.id, move chunk_event, false)
+    }
+    session.response = response
     session.status = "completed"
-    vaskor.runtime.save_session(path, session) catch {
-        std.sys.IoError { .. } => std.sys.Stdio.eprintln("vaskor: could not persist completed daemon session ${session.id}"),
+    let save_err: Option<str> = try {
+        vaskor.runtime.save_session(pending.path, session)?
+        .None
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vaskor: could not persist completed daemon session ${session.id}")
+            .Some("could not persist completed daemon session")
+        },
+    }
+    seq += 1
+    let done_event = if save_err is .Some(msg) {
+        Event { seq: seq, event: "done", status: "failed", error: msg }
+    } else {
+        Event { seq: seq, event: "done", status: "completed" }
+    }
+    append_event(state, session.id, move done_event, true)
+}
+
+priv fn peer_disconnected(peer: std.os.Fd) -> bool needs { std.os.Libc } {
+    let ready = std.os.term_poll(peer.borrow().raw_fd(), std.os.POLLIN, 0)
+    if ready <= 0 { return false }
+    let probe: [u8; 1] = [0; 1]
+    let n = std.os.recv(peer, mut probe[0..1]) catch { std.os.Errno { .. } => return true }
+    n == 0
+}
+
+priv fn send_static_events(peer: std.os.Fd, events: Vec<Event>, after: u64) needs { std.os.Libc } {
+    let sent_done = false
+    for ev in events {
+        if ev.seq > after {
+            if !write_frame(peer, std.json.encode(ev)) { return }
+            if ev.event == "done" { sent_done = true }
+        }
+    }
+    if !sent_done && !events.is_empty() {
+        let last = events[events.len() - 1]
+        let _ = write_frame(peer, std.json.encode(last))
     }
 }
 
-priv fn handle(peer: std.os.Fd, id: str) -> bool
-    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+priv fn poll_run_events(
+    state: view std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    session_id: str,
+    cursor: u64,
+) -> Option<SubscribePoll> {
+    std.sync.Shared.with_mutex(state) { s =>
+        let .Some(run) = s.runs.get_view(session_id) else { return .None }
+        let batch: Vec<Event> = []
+        for ev in run.events {
+            if ev.seq > cursor {
+                batch.push(clone_event(ev))
+            }
+        }
+        if run.finished && batch.is_empty() && !run.events.is_empty() {
+            batch.push(clone_event(run.events[run.events.len() - 1]))
+        }
+        .Some(SubscribePoll { batch: batch, finished: run.finished })
+    }
+}
+
+priv fn subscribe(
+    peer: std.os.Fd,
+    session_id: str,
+    after: u64,
+    state_dir: str,
+    state: view std.sync.Shared<std.sync.Mutex<DaemonState>>,
+) needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
+    let in_memory = std.sync.Shared.with_mutex(state) { s => s.runs.contains(session_id) }
+    if !in_memory {
+        let session = vaskor.runtime.load_session_in(state_dir, session_id) catch {
+            std.sys.IoError { kind: .NotFound, .. } => { reply(peer, Reply { ok: false, error: "saved session not found" }); return },
+            std.sys.IoError { .. } => { reply(peer, Reply { ok: false, error: "could not read session record" }); return },
+            e => { reply(peer, Reply { ok: false, error: vaskor.runtime.describe(e) }); return },
+        }
+        if session.status == "in_progress" {
+            reply(peer, Reply { ok: false, error: "session is not active in this daemon" })
+            return
+        }
+        if !write_frame(peer, std.json.encode(Reply { ok: true, id: session_id.clone() })) { return }
+        send_static_events(peer, events_from_session(session), after)
+        return
+    }
+    if !write_frame(peer, std.json.encode(Reply { ok: true, id: session_id.clone() })) { return }
+    let cursor: u64 = after
+    loop {
+        let .Some(polled) = poll_run_events(state, session_id, cursor) else { return }
+        for ev in polled.batch {
+            if !write_frame(peer, std.json.encode(ev)) { return }
+            cursor = ev.seq
+            if ev.event == "done" { return }
+        }
+        if polled.finished { return }
+        if peer_disconnected(peer) { return }
+        std.tasks.sleep(std.time.millis(5)) catch { std.tasks.Cancelled { .. } => return }
+    }
+}
+
+priv fn handle_peer(
+    peer: std.os.Fd,
+    daemon_id: str,
+    state_dir: str,
+    state: view std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    stopping: view std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Option<PendingRun> needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
     let raw = vaskor.daemon_ipc.read(peer, REQUEST_CAP) catch {
-        std.os.Errno { .. } => { reply(peer, Reply { ok: false, error: "invalid or incomplete request frame" }); return true },
-        e => { reply(peer, Reply { ok: false, error: vaskor.daemon_ipc.describe(e) }); return true },
+        std.os.Errno { .. } => { reply(peer, Reply { ok: false, error: "invalid or incomplete request frame" }); return .None },
+        e => { reply(peer, Reply { ok: false, error: vaskor.daemon_ipc.describe(e) }); return .None },
     }
     let .Some(request) = parse(raw) else {
         reply(peer, Reply { ok: false, error: "invalid daemon request" })
-        return true
+        return .None
     }
     if request.op == "submit" {
-        submit(peer, request.prompt)
-    } else {
-        reply(peer, Reply { ok: true, id: id.clone() })
+        return prepare_submit(peer, request.prompt, state_dir, state)
     }
-    request.op != "stop"
+    if request.op == "subscribe" {
+        subscribe(peer, request.id, request.after ?? 0, state_dir, state)
+        return .None
+    }
+    if request.op == "stop" {
+        std.sync.Shared.with(stopping) { flag => flag.store(true, .Release) }
+    }
+    reply(peer, Reply { ok: true, id: daemon_id.clone() })
+    .None
+}
+
+priv fn worker_loop(
+    peers: std.sync.Channel<std.os.Fd>,
+    daemon_id: str,
+    state_dir: str,
+    move state: std.sync.Shared<std.sync.Mutex<DaemonState>>,
+    move stopping: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    defer std.sync.Shared.release_mutex(move state)
+    defer std.sync.Shared.release_atomic(move stopping)
+    loop {
+        let peer = peers.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let pending = handle_peer(peer, daemon_id, state_dir, state, stopping)
+        std.os.close(move peer) ?? ()
+        if pending is .Some(run) {
+            execute_mock_run(run, state)
+        }
+    }
+}
+
+priv fn join_all(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
+    std.Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
 }
 
 priv fn serve() -> u8
-    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Random, std.sys.Stdio } {
-    let path = vaskor.daemon_ipc.endpoint(true) catch {
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let state_dir = vaskor.runtime.private_state(true) catch {
         _ => { std.sys.Stdio.eprintln("vaskor: daemon requires a private state directory"); return 1 },
     }
+    let path = "$state_dir/daemon.sock"
+    let delay_ms = parse_chunk_delay_ms()
     let id = vaskor.runtime.new_id() catch {
         _ => { std.sys.Stdio.eprintln("vaskor: could not create a daemon ID"); return 1 },
     }
@@ -134,13 +422,54 @@ priv fn serve() -> u8
         }
     }
     std.sys.Stdio.eprintln("daemon: $id")
-    loop {
-        let peer = std.sys.Unix.accept(listener) catch {
-            _ => { std.sys.Stdio.eprintln("vaskor: could not accept daemon connection"); return 1 },
+    let state = std.sync.Shared.new_mutex(DaemonState {
+        runs: Map.new(),
+        order: [],
+        chunk_delay_ms: delay_ms,
+    })
+    defer std.sync.Shared.release_mutex(move state)
+    let stopping = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move stopping)
+    let peers = std.sync.Channel.new<std.os.Fd>(32)
+    defer std.sync.Channel.close_drain(move peers) { move fd => std.os.close(move fd) ?? () }
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..8 {
+            workers.push(fork {
+                let worker_state = std.sync.Shared.share(state)
+                let worker_stop = std.sync.Shared.share(stopping)
+                worker_loop(peers, id.clone(), state_dir.clone(), move worker_state, move worker_stop)
+            })
         }
-        let keep_serving = handle(peer, id)
-        std.os.close(move peer) ?? ()
-        if !keep_serving { return 0 }
+        let exit_code: u8 = 0
+        loop {
+            let is_stopping = std.sync.Shared.with(stopping) { flag => flag.load(.Acquire) }
+            if is_stopping {
+                break
+            }
+            let ready = std.os.term_poll(listener.borrow().raw_fd(), std.os.POLLIN, 25)
+            if ready == 0 || ready == -std.os.EINTR { continue }
+            if ready < 0 {
+                std.sys.Stdio.eprintln("vaskor: could not poll daemon socket")
+                exit_code = 1
+                break
+            }
+            let peer = std.sys.Unix.accept(listener) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("vaskor: could not accept daemon connection")
+                    exit_code = 1
+                    break
+                },
+            }
+            if peers.send(move peer) is .Err(send_err) {
+                match send_err {
+                    .Full { item } | .Closed { item } => std.os.close(move item) ?? (),
+                }
+            }
+        }
+        std.sync.Channel.close(peers)
+        join_all(move workers)
+        return exit_code
     }
 }
 
@@ -182,8 +511,79 @@ priv fn client(request: Request) -> u8 needs { std.os.Libc, std.sys.Clock, std.s
     0
 }
 
+priv fn attach_client(session_id: str, after: u64) -> u8
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Stdio } {
+    let path = vaskor.daemon_ipc.endpoint(false) catch {
+        _ => { std.sys.Stdio.eprintln("vaskor: daemon endpoint unavailable (try vaskor daemon serve)"); return 1 },
+    }
+    let peer = std.sys.Unix.connect(path) catch {
+        _ => { std.sys.Stdio.eprintln("vaskor: could not connect to daemon (try vaskor daemon serve)"); return 1 },
+    }
+    defer { std.os.close(move peer) ?? () }
+    let request = Request { op: "subscribe", id: session_id.clone(), after: if after > 0 { .Some(after) } else { .None } }
+    vaskor.daemon_ipc.write(peer, std.json.encode(request)) catch {
+        std.os.Errno { .. } => { std.sys.Stdio.eprintln("vaskor: could not send subscribe request"); return 1 },
+        e => { std.sys.Stdio.eprintln("vaskor: ${vaskor.daemon_ipc.describe(e)}"); return 1 },
+    }
+    let reader = vaskor.daemon_ipc.new_reader()
+    let raw_reply = vaskor.daemon_ipc.read_next(mut reader, peer, RESPONSE_CAP, REPLY_TIMEOUT_NS) catch {
+        std.os.Errno { .. } => { std.sys.Stdio.eprintln("vaskor: could not read daemon response"); return 1 },
+        e => { std.sys.Stdio.eprintln("vaskor: ${vaskor.daemon_ipc.describe(e)}"); return 1 },
+    }
+    let response = std.json.decode<Reply>(raw_reply) catch {
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("vaskor: could not read a valid daemon response"); return 1 },
+    }
+    if response.version != 1 {
+        std.sys.Stdio.eprintln("vaskor: could not read a valid daemon response")
+        return 1
+    }
+    if !response.ok {
+        std.sys.Stdio.eprintln("vaskor: ${vaskor.runtime.terminal_text(response.error)}")
+        return 1
+    }
+    loop {
+        let raw_event = vaskor.daemon_ipc.read_next(mut reader, peer, EVENT_CAP, EVENT_TIMEOUT_NS) catch {
+            std.os.Errno { .. } => { std.sys.Stdio.eprintln("vaskor: daemon stream disconnected"); return 1 },
+            e => { std.sys.Stdio.eprintln("vaskor: ${vaskor.daemon_ipc.describe(e)}"); return 1 },
+        }
+        let ev = std.json.decode<Event>(raw_event) catch {
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("vaskor: received invalid daemon event"); return 1 },
+        }
+        if ev.version != 1 {
+            std.sys.Stdio.eprintln("vaskor: received invalid daemon event")
+            return 1
+        }
+        if ev.event == "chunk" {
+            std.sys.Stdio.write_out(vaskor.runtime.terminal_text(ev.text)) catch {
+                std.sys.IoError { .. } => return 1,
+            }
+        } else if ev.event == "done" {
+            if ev.status == "completed" { return 0 }
+            let msg = if ev.error.is_empty() { "session ended with status ${ev.status}" } else { ev.error }
+            std.sys.Stdio.eprintln("vaskor: ${vaskor.runtime.terminal_text(msg)}")
+            return 1
+        } else {
+            std.sys.Stdio.eprintln("vaskor: received unknown daemon event")
+            return 1
+        }
+    }
+}
+
+priv fn parse_attach(args: Vec<str>) -> Option<(str, u64)> {
+    if args.len() == 3 {
+        return .Some((args[2].clone(), 0))
+    }
+    if args.len() == 5 && args[2] == "--after" {
+        let seq = std.num.parse_u64(args[3]) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None,
+        }
+        return .Some((args[4].clone(), seq))
+    }
+    .None
+}
+
 pub fn command(args: Vec<str>) -> u8
-    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Random, std.sys.Stdio } {
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     if args.len() == 2 {
         match args[1] {
             "serve" => return serve(),
@@ -201,14 +601,54 @@ pub fn command(args: Vec<str>) -> u8
         }
         std.sys.Stdio.eprintln("vaskor: prompt must be nonempty and at most 16384 bytes")
         return 2
+    } else if args.len() == 3 && args[1] == "attach" && args[2] == "--help" {
+        std.sys.Stdio.write_out(HELP) catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    } else if args.len() >= 3 && args[1] == "attach" {
+        if parse_attach(args) is .Some((session_id, after)) {
+            if !vaskor.runtime.is_session_id(session_id) {
+                std.sys.Stdio.eprintln("vaskor: invalid session ID (expected a lowercase UUID v4)")
+                return 2
+            }
+            return attach_client(session_id, after)
+        }
     }
     std.sys.Stdio.eprintln(HELP)
     2
 }
 
-test "daemon request version, fields and prompt are checked before dispatch" {
+test "daemon request version, fields, prompt and subscribe are checked before dispatch" {
     assert parse("{\"version\":1,\"op\":\"ping\"}").is_some()
     assert parse("{\"version\":2,\"op\":\"ping\"}").is_none()
     assert parse("{\"version\":1,\"op\":\"ping\",\"op\":\"stop\"}").is_none()
     assert parse("{\"version\":1,\"op\":\"submit\",\"prompt\":\" \"}").is_none()
+    assert parse("{\"version\":1,\"op\":\"submit\",\"prompt\":\"hi\",\"after\":1}").is_none()
+    let id = "12345678-1234-4234-8234-123456789abc"
+    let sub = parse("{\"version\":1,\"op\":\"subscribe\",\"id\":\"$id\"}")
+    assert sub is .Some(Request { op: "subscribe", after: .None, .. })
+    let sub_after = parse("{\"version\":1,\"op\":\"subscribe\",\"id\":\"$id\",\"after\":2}")
+    assert sub_after is .Some(Request { op: "subscribe", after: .Some(2), .. })
+    assert parse("{\"version\":1,\"op\":\"subscribe\",\"id\":\"not-a-uuid\"}").is_none()
+    assert parse("{\"version\":1,\"op\":\"subscribe\",\"id\":\"$id\",\"prompt\":\"x\"}").is_none()
+    assert parse("{\"version\":1,\"op\":\"ping\",\"after\":1}").is_none()
+}
+
+test "daemon mock chunks and saved session events preserve exact response" {
+    let chunks = mock_chunks("hello")
+    assert chunks.len() == 4
+    let joined: str = ""
+    for chunk in chunks { joined.push(chunk) }
+    assert joined == vaskor.runtime.mock_response("hello")
+    let saved = vaskor.runtime.Session {
+        id: "12345678-1234-4234-8234-123456789abc",
+        status: "completed",
+        provider: "mock",
+        model: "",
+        prompt: "hello",
+        response: joined,
+    }
+    let events = events_from_session(saved)
+    assert events.len() == 2
+    assert events[0].seq == 1 && events[0].event == "chunk" && events[0].text == "[mock] Received: hello\n"
+    assert events[1].seq == 2 && events[1].event == "done" && events[1].status == "completed"
 }

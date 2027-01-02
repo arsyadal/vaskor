@@ -264,7 +264,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Rand
     if args[0] == "session" { return session_command(args) }
     if args[0] == "tui" { return tui_command(args) }
     if args[0] == "daemon" {
-        provide { std.os.Libc, std.sys.Clock.Live, std.sys.Unix.Live } { return vaskor.daemon.command(args) }
+        provide { std.os.Libc, std.sys.Clock.Live, std.sys.Unix.Live, std.tasks.PoolTasks } { return vaskor.daemon.command(args) }
     }
     if args[0] != "run" {
         std.sys.Stdio.eprintln("vaskor: unknown command (try --help)")

@@ -121,7 +121,7 @@ pub fn new_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
     std.Uuid.v4()?.text()
 }
 
-priv fn is_session_id(id: str) -> bool {
+pub fn is_session_id(id: str) -> bool {
     let uuid = std.Uuid.parse(id) catch { std.Malformed { .. } => return false }
     if uuid.version() != 4 || uuid.text() != id { return false }
     // RFC UUID variant: the two most significant bits are 10.
@@ -147,6 +147,12 @@ pub fn mock_response(prompt: str) -> str { "[mock] Received: $prompt\n" }
 pub fn start_session(session: Session) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Error } {
     if !is_session_id(session.id) { fail .StateDirectory }
     let state = private_state(true)?
+    start_session_in(state, session)?
+}
+
+pub fn start_session_in(state: str, session: Session) -> str needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if !is_session_id(session.id) { fail .StateDirectory }
+    check_private_dir(state)?
     let sessions = std.path.join(state, "sessions")
     ensure_private_dir(sessions)?
     let run = std.path.join(sessions, session.id)
@@ -160,9 +166,8 @@ pub fn save_session(path: str, session: Session) needs { std.sys.Fs } fails { st
     std.sys.write_text(path, "${std.json.encode(session)}\n")?
 }
 
-pub fn read_session(id: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Error } {
+priv fn read_raw_session_in(state: str, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     if !is_session_id(id) { fail .InvalidSessionId }
-    let state = state_home()?
     check_private_dir(state)?
     let sessions = std.path.join(state, "sessions")
     check_private_dir(sessions)?
@@ -176,14 +181,10 @@ pub fn read_session(id: str) -> str needs { std.sys.Env, std.sys.Fs } fails { st
         fail .PrivateSessionRecord
     }
     let bytes = std.sys.Fs.read_regular_bounded_fd(file, 16777216)?
-    let raw = bytes.to_str() catch { std.Malformed { .. } => fail Error.InvalidSessionRecord }
-    render_session(raw, id) catch {
-        std.json.Bad { .. } => fail Error.InvalidSessionRecord,
-        e => fail e,
-    }
+    bytes.to_str() catch { std.Malformed { .. } => fail Error.InvalidSessionRecord }
 }
 
-priv fn render_session(raw: str, id: str) -> str fails { std.json.Bad, Error } {
+priv fn decode_session(raw: str, id: str) -> Session fails { std.json.Bad, Error } {
     let record = std.json.decode<Session>(raw)?
     let cursor = std.json.Cursor.new(raw)
     if cursor.field("schema_version")?.as_u64()? != 1 || record.id != id {
@@ -192,6 +193,29 @@ priv fn render_session(raw: str, id: str) -> str fails { std.json.Bad, Error } {
     if record.status != "completed" && record.status != "failed" && record.status != "in_progress" {
         fail .InvalidSessionRecord
     }
+    record
+}
+
+pub fn load_session_in(state: str, id: str) -> Session needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let raw = read_raw_session_in(state, id)?
+    decode_session(raw, id) catch {
+        std.json.Bad { .. } => fail Error.InvalidSessionRecord,
+        e => fail e,
+    }
+}
+
+pub fn read_session(id: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Error } {
+    if !is_session_id(id) { fail .InvalidSessionId }
+    let state = state_home()?
+    let raw = read_raw_session_in(state, id)?
+    render_session(raw, id) catch {
+        std.json.Bad { .. } => fail Error.InvalidSessionRecord,
+        e => fail e,
+    }
+}
+
+priv fn render_session(raw: str, id: str) -> str fails { std.json.Bad, Error } {
+    let _ = decode_session(raw, id)?
     // Preserve all values while preventing Unicode and ASCII terminal control sequences.
     let formatted = std.json.format_pretty_with(raw, std.json.PrettyOptions { escape_non_ascii: true })?
     formatted.replace("\x7f", "\\u007f")

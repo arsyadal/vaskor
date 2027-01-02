@@ -35,11 +35,12 @@ Run `./vaskor daemon serve` in a dedicated terminal. In another terminal in the 
 ```sh
 ./vaskor daemon ping
 session_id=$(./vaskor daemon submit "Say hello offline")
+./vaskor daemon attach "$session_id"
 ./vaskor session show "$session_id"
 ./vaskor daemon stop
 ```
 
-The submitted session can briefly be `in_progress`. Submission is offline and the daemon owns the accepted run after the client disconnects. This experiment does not run providers or tools and does not survive the daemon itself crashing. See the [daemon protocol](docs/daemon.md) for details.
+Submission is offline and the daemon owns the accepted run after the client disconnects. `daemon attach [--after SEQ] ID` subscribes to an active or completed session's event stream without re-running the model or tools; detaching leaves an active run intact. This experiment does not run live providers or tools and does not survive the daemon itself crashing. See the [daemon protocol](docs/daemon.md) for details.
 
 ## Develop
 
