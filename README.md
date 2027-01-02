@@ -1,6 +1,6 @@
 # Vaskor
 
-A native coding agent harness written in Blood. The v0.1 preview runs one agent, streams responses, gates a read-only workspace tool, and persists a local session. Swarm and workspace isolation are future work, not current guarantees.
+A native coding agent harness written in Blood. Vaskor runs one agent, streams responses, gates a read-only workspace tool, and persists a local session. The v0.2 preview adds an offline terminal menu. Swarm and workspace isolation are future work, not current guarantees.
 
 ## Build and run offline
 
@@ -15,6 +15,8 @@ blood build -o ./vaskor
 The default `mock` provider is deterministic and does not call an AI model or use the network. Pass `--allow-list` to exercise its one built-in tool: it lists up to 64 visible names in the current directory without reading contents or walking subdirectories.
 
 To inspect a saved session, copy the UUID from the `session:` path and pass it to `./vaskor session show UUID`. The command prints formatted JSON to stdout. It does not modify the record, resume the session, or contact a provider.
+
+Run `./vaskor tui` for an interactive, line-based menu. Choose `1` to run a mock prompt, `2` to inspect a saved session by UUID, or `q` to quit. Press Enter after each choice. Workspace listing is denied unless you answer `y` for that run. The menu has no live provider option.
 
 ## Run with OpenAI
 

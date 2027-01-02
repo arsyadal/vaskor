@@ -38,18 +38,18 @@ class Acceptance(unittest.TestCase):
                     "VASKOR_TEST_REQUESTS": str(self.requests)}
         self.env.pop("OPENAI_API_KEY", None)
 
-    def invoke(self, *args, scenario=None):
+    def invoke(self, *args, scenario=None, input_text=None):
         env = self.env.copy()
         if scenario:
             env.update(OPENAI_API_KEY=KEY, VASKOR_TEST_SCENARIO=scenario)
         return subprocess.run([BINARY, *args], cwd=self.cwd, env=env, capture_output=True,
-                              text=True, encoding="utf-8", timeout=15)
+                              text=True, encoding="utf-8", timeout=15, input=input_text)
 
     def session(self, process):
         records = list(self.home.glob(".vaskor/sessions/*/session.json"))
         self.assertEqual(len(records), 1, process.stderr)
         self.assertIn(f"session: {records[0]}", process.stderr)
-        for private in [records[0], *records[0].parents[:3]]:
+        for private in [records[0], *tuple(records[0].parents)[:3]]:
             self.assertEqual(stat.S_IMODE(private.stat().st_mode) & 0o077, 0)
         raw = records[0].read_text(encoding="utf-8")
         self.assertNotIn(KEY, raw)
@@ -83,6 +83,40 @@ class Acceptance(unittest.TestCase):
         result = self.session(process)["tool_result"]
         self.assertEqual(len(result["names"]), 64)
         self.assertTrue(result["truncated"])
+
+    def assert_offline_tui_run(self, process, expected_listing):
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertIn("[mock] Received: Hello", process.stdout)
+        session = self.session(process)
+        self.assertEqual(session["provider"], "mock")
+        self.assertEqual(session["status"], "completed")
+        self.assertEqual(session["prompt"], "Hello")
+        self.assertEqual(session["tool_result"], expected_listing)
+        self.assertFalse(self.requests.exists())
+
+    def test_tui_runs_offline_when_listing_is_denied(self):
+        process = self.invoke("tui", input_text="1\nHello\nn\nq\n")
+        self.assert_offline_tui_run(process, None)
+
+    def test_tui_runs_offline_when_listing_permission_is_blank(self):
+        process = self.invoke("tui", input_text="1\nHello\n\nq\n")
+        self.assert_offline_tui_run(process, None)
+
+    def test_tui_recovers_from_invalid_choice_and_grants_listing(self):
+        process = self.invoke("tui", input_text="invalid\n1\nHello\ny\nq\n")
+        self.assert_offline_tui_run(process, {
+            "names": ["nested", "visible.txt"], "truncated": False,
+        })
+
+    def test_tui_returns_to_menu_and_does_not_reuse_listing_permission(self):
+        process = self.invoke("tui", input_text="1\nFirst\ny\n1\nSecond\nn\nq\n")
+        self.assertEqual(process.returncode, 0, process.stderr)
+        records = list(self.home.glob(".vaskor/sessions/*/session.json"))
+        self.assertEqual(len(records), 2, process.stderr)
+        sessions = [json.loads(record.read_bytes()) for record in records]
+        self.assertEqual({session["prompt"]: session["tool_result"] is not None
+                          for session in sessions}, {"First": True, "Second": False})
+        self.assertFalse(self.requests.exists())
 
     def test_live_output_arrives_before_done(self):
         marker = self.home / "continue"
@@ -185,6 +219,44 @@ class Acceptance(unittest.TestCase):
         self.session(process)
         record, = self.home.glob(".vaskor/sessions/*/session.json")
         return record
+
+    def test_tui_inspects_saved_session_offline_without_modifying_it(self):
+        record = self.save_mock_session()
+        original = record.read_bytes()
+        before = record.stat()
+        process = self.invoke("tui", input_text=f"2\n{record.parent.name}\nq\n")
+        self.assertEqual(process.returncode, 0, process.stderr)
+        decoder = json.JSONDecoder()
+        expected = json.loads(original)
+        for offset, char in enumerate(process.stdout):
+            if char == "{":
+                try:
+                    payload, _ = decoder.raw_decode(process.stdout, offset)
+                except json.JSONDecodeError:
+                    continue
+                if payload == expected:
+                    break
+        else:
+            self.fail(f"Saved session JSON missing from stdout: {process.stdout!r}")
+        self.assertEqual(list(self.home.glob(".vaskor/sessions/*/session.json")), [record])
+        self.assertEqual(record.read_bytes(), original)
+        after = record.stat()
+        self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+        self.assertFalse(self.requests.exists())
+
+    def test_tui_exits_cleanly_on_eof_or_quit_without_creating_state(self):
+        for input_text in ("", "q\n1\nHello\ny\n", "1\nHello\n"):
+            with self.subTest(input_text=input_text):
+                process = self.invoke("tui", input_text=input_text)
+                self.assertEqual(process.returncode, 0, process.stderr)
+                self.assertFalse((self.home / ".vaskor").exists())
+                self.assertFalse(self.requests.exists())
+
+    def test_tui_rejects_an_oversized_prompt_before_creating_state(self):
+        process = self.invoke("tui", input_text="1\n" + "x" * 16385 + "\ny\nq\n")
+        self.assertEqual(process.returncode, 2, process.stderr)
+        self.assertIn("16384", process.stderr)
+        self.assertFalse((self.home / ".vaskor").exists())
 
     def test_session_show_prints_saved_json_offline_without_modifying_it(self):
         record = self.save_mock_session()

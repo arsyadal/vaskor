@@ -1,0 +1,41 @@
+namespace vaskor.tui
+
+pub const HELP: str = "Usage: vaskor tui\n\nOpen an offline terminal menu. Choose 1 to run, 2 to inspect, or q to quit.\n"
+
+priv const MENU: str = "\nVaskor | offline\n  1  Run a mock prompt\n  2  Inspect a saved session\n  q  Quit\n> "
+
+pub fn open(run_mock: (str, bool) -> u8, show_session: (str) -> u8) -> u8 needs { std.sys.Stdio } {
+    menu(run_mock, show_session) catch {
+        std.io.TooLong { .. } => { std.sys.Stdio.eprintln("vaskor: input line exceeds 16384 bytes"); 2 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("vaskor: terminal input must be UTF-8"); 2 },
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("vaskor: could not read or write the terminal"); 1 },
+    }
+}
+
+priv fn menu(run_mock: (str, bool) -> u8, show_session: (str) -> u8) -> u8
+    needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
+    let input = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 16384 })
+    loop {
+        std.sys.Stdio.write_out(MENU)?
+        let .Some(choice) = input.next_line()? else { return 0 }
+        match choice.trim() {
+            "1" => {
+                std.sys.Stdio.write_out("Prompt (blank to cancel): ")?
+                let .Some(prompt) = input.next_line()? else { return 0 }
+                if prompt.trim().is_empty() { continue }
+                std.sys.Stdio.write_out("Allow listing visible workspace names once? [y/N] ")?
+                let .Some(answer) = input.next_line()? else { return 0 }
+                let allow = std.text.eq_ignore_ascii_case(answer.trim(), "y")
+                let _ = run_mock(prompt, allow)
+            },
+            "2" => {
+                std.sys.Stdio.write_out("Session UUID (blank to cancel): ")?
+                let .Some(id) = input.next_line()? else { return 0 }
+                if id.trim().is_empty() { continue }
+                let _ = show_session(id.trim())
+            },
+            "q" | "Q" => return 0,
+            _ => std.sys.Stdio.write_out("Choose 1, 2, or q.\n")?,
+        }
+    }
+}

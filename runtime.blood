@@ -65,13 +65,15 @@ priv fn is_empty_object(arguments: str) -> bool {
     seen == 2
 }
 
-pub fn authorize_list(allowed: bool, name: str, arguments: str) fails { Error } {
+priv fn authorize_list(allowed: bool, name: str, arguments: str) fails { Error } {
     if name != "list_workspace" { fail .UnknownTool }
     if !allowed { fail .ToolDenied }
     if !is_empty_object(arguments) { fail .InvalidArguments }
 }
 
-pub fn list_workspace() -> Listing needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn execute_workspace_tool(allowed: bool, name: str, arguments: str) -> Listing
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    authorize_list(allowed, name, arguments)?
     let entries = std.sys.Fs.list(".")?
     let names: Vec<str> = []
     let bytes: u64 = 0
