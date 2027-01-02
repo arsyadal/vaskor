@@ -2,7 +2,7 @@
 
 Vaskor is a native coding agent harness written in Blood. `vaskor` is its first interface. The first milestone proves one bounded agent run before introducing a daemon, workers, or repository writes.
 
-For later milestones and their exit criteria, see the [roadmap](roadmap.md).
+For later milestones and their exit criteria, see the [roadmap](roadmap.md). The experimental v0.3 work has a separate [daemon protocol](daemon.md).
 
 ## Vertical slice
 

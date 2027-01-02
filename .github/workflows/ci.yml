@@ -22,3 +22,4 @@ jobs:
           blood lint
           blood build -o ./vaskor
           python3 tests/acceptance.py ./vaskor
+          python3 tests/daemon_acceptance.py ./vaskor

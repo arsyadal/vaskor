@@ -1,7 +1,7 @@
 namespace vaskor
 
 priv const VERSION: str = "0.2.0"
-priv const HELP: str = "\nUsage:\n  vaskor run [--provider mock|openai] [--model MODEL] [--allow-list] [--] PROMPT\n  vaskor session show ID\n  vaskor tui\n  vaskor --help\n  vaskor --version\n\nThe default provider is offline mock. OpenAI needs --model and OPENAI_API_KEY.\n--allow-list lets the provider request visible workspace names once.\n"
+priv const HELP: str = "\nUsage:\n  vaskor run [--provider mock|openai] [--model MODEL] [--allow-list] [--] PROMPT\n  vaskor session show ID\n  vaskor tui\n  vaskor daemon --help\n  vaskor --help\n  vaskor --version\n\nThe default provider is offline mock. OpenAI needs --model and OPENAI_API_KEY.\n--allow-list lets the provider request visible workspace names once.\n"
 
 priv struct Config {
     provider: str,
@@ -108,11 +108,9 @@ priv fn live_turn(model: str, messages: Vec<Message>, tools_enabled: bool) -> (v
 }
 
 priv fn run_mock(config: Config, mut session: vaskor.runtime.Session) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
-    let heading = "[mock] Received: "
-    let prompt = "${config.prompt}\n"
-    emit(heading) catch { std.sys.IoError { .. } => return .Some("could not write model output") }
-    emit(prompt) catch { std.sys.IoError { .. } => return .Some("could not write model output") }
-    session.response = "$heading$prompt"
+    let response = vaskor.runtime.mock_response(config.prompt)
+    emit(response) catch { std.sys.IoError { .. } => return .Some("could not write model output") }
+    session.response = response
     if config.allow_list {
         let result = vaskor.runtime.execute_workspace_tool(config.allow_list, "list_workspace", "{}") catch {
             std.sys.IoError { .. } => return .Some("could not list the workspace root"),
@@ -265,6 +263,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Rand
     }
     if args[0] == "session" { return session_command(args) }
     if args[0] == "tui" { return tui_command(args) }
+    if args[0] == "daemon" {
+        provide { std.os.Libc, std.sys.Clock.Live, std.sys.Unix.Live } { return vaskor.daemon.command(args) }
+    }
     if args[0] != "run" {
         std.sys.Stdio.eprintln("vaskor: unknown command (try --help)")
         return 2

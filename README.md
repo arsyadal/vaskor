@@ -28,6 +28,19 @@ Set `OPENAI_API_KEY` in your environment, install curl **8.3+**, and choose a mo
 
 Live mode sends your prompt to OpenAI. With `--allow-list`, it can also send visible names from the current directory once. No shell command, file-reading tool, or workspace write tool is exposed. Model output goes to stdout. A session path is printed to stderr; the JSON record under `~/.vaskor/sessions/` can contain the prompt, response, and tool result. Keep those records private. Interruptions are not automatically resumed.
 
+## Try the experimental local daemon
+
+Run `./vaskor daemon serve` in a dedicated terminal. In another terminal in the project directory:
+
+```sh
+./vaskor daemon ping
+session_id=$(./vaskor daemon submit "Say hello offline")
+./vaskor session show "$session_id"
+./vaskor daemon stop
+```
+
+The submitted session can briefly be `in_progress`. Submission is offline and the daemon owns the accepted run after the client disconnects. This experiment does not run providers or tools and does not survive the daemon itself crashing. See the [daemon protocol](docs/daemon.md) for details.
+
 ## Develop
 
 ```sh
@@ -36,6 +49,7 @@ blood test
 blood lint
 blood build -o ./vaskor
 python3 tests/acceptance.py ./vaskor
+python3 tests/daemon_acceptance.py ./vaskor
 ```
 
 The acceptance tests use temporary homes and an offline transport fixture; no API key or network call is needed. See the [v0.1 design](docs/design.md) for the runtime and safety boundaries, and the [v0.1 to v1.0 roadmap](docs/roadmap.md) for planned milestones. Licensed under [MIT](LICENSE).

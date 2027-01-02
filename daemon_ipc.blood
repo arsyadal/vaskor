@@ -1,0 +1,127 @@
+namespace vaskor.daemon_ipc
+
+@derive(Copy)
+pub enum Error {
+    Timeout,
+    Truncated,
+    Oversize,
+    InvalidUtf8,
+    EmbeddedNewline,
+}
+
+pub fn describe(error: Error) -> str {
+    match error {
+        .Timeout => "socket frame read timed out",
+        .Truncated => "socket closed before newline",
+        .Oversize => "socket frame exceeds byte limit",
+        .InvalidUtf8 => "socket frame is not valid UTF-8",
+        .EmbeddedNewline => "socket frame contains an embedded newline",
+    }
+}
+
+pub fn endpoint(create: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, vaskor.runtime.Error } {
+    let state = vaskor.runtime.private_state(create)?
+    "$state/daemon.sock"
+}
+
+/// Reads the first newline-terminated frame from an exclusively owned connection.
+/// The byte cap excludes LF. The caller must not reuse the connection for another request.
+pub fn read(fd: std.os.Fd, cap: u64) -> str needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno, Error } {
+    read_with_budget(fd, cap, 5_000_000_000)?
+}
+
+priv fn read_with_budget(fd: std.os.Fd, cap: u64, budget_ns: u64) -> str needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno, Error } {
+    let start = std.sys.Clock.now()
+    let buf: [u8; 4096] = [0; 4096]
+    let data = std.bytes.Bytes.new()
+    loop {
+        let elapsed = std.sys.Clock.now() - start
+        if elapsed >= budget_ns { fail Error.Timeout }
+        let left = budget_ns - elapsed
+        let ms = (1 + (left - 1) / 1_000_000).to_i32()
+        let ready = std.os.term_poll(fd.borrow().raw_fd(), std.os.POLLIN, ms)
+        if ready == 0 { fail Error.Timeout }
+        if ready == -std.os.EINTR { continue }
+        if ready < 0 { fail std.os.Errno { code: -ready } }
+        // Read no more than the remaining payload plus its delimiter (or the first excess byte).
+        let remaining = cap - data.len()
+        let limit = if remaining < 4096 { remaining + 1 } else { 4096 }
+        let n = std.os.recv(fd, mut buf[0..limit])?
+        if n == 0 { fail Error.Truncated }
+        let end = std.bytes.find_byte(buf, 0, n, '\n')
+        if end > remaining { fail Error.Oversize }
+        data.push_bytes(buf[0..end])
+        if end < n {
+            return try { std.bytes.Bytes.into_str(move data)? } catch {
+                std.Malformed { .. } => fail Error.InvalidUtf8,
+            }
+        }
+    }
+}
+
+/// Writes one frame to a blocking stream socket without raising SIGPIPE on peer disconnect.
+pub fn write(fd: std.os.Fd, line: str) needs { std.os.Libc } fails { std.os.Errno, Error } {
+    if std.bytes.find_byte(line, 0, line.len(), '\n') != line.len() { fail Error.EmbeddedNewline }
+    if std.os.target() is .MacOs {
+        if std.os.get_option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE)? == 0 {
+            std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, 1)?
+        }
+    }
+    std.os.send_all(fd, line)?
+    std.os.send_all(fd, b"\n")?
+}
+
+test "daemon IPC round trips UTF-8 at the byte limit" {
+    provide { std.os.Libc, std.sys.Clock.Live } {
+        let (sender, receiver) = std.os.unix_pair()?
+        defer std.os.close(move sender) ?? ()
+        defer std.os.close(move receiver) ?? ()
+        write(sender, "café")?
+        assert read(receiver, 5)? == "café"
+    }
+}
+
+test "daemon IPC rejects oversize and malformed frames" {
+    provide { std.os.Libc, std.sys.Clock.Live } {
+        let (sender, receiver) = std.os.unix_pair()?
+        defer std.os.close(move sender) ?? ()
+        defer std.os.close(move receiver) ?? ()
+        std.os.send_all(sender, b"abc")?
+        let oversize = try { let _ = read(receiver, 2)?; false } catch { Error.Oversize => true, _ => ? }
+        assert oversize
+        let invalid: [u8; 2] = [255, 10]
+        std.os.send_all(sender, invalid)?
+        let malformed = try { let _ = read(receiver, 2)?; false } catch { Error.InvalidUtf8 => true, _ => ? }
+        assert malformed
+    }
+}
+
+test "daemon IPC detects truncated EOF and safe broken pipe" {
+    provide { std.os.Libc, std.sys.Clock.Live } {
+        let (sender, receiver) = std.os.unix_pair()?
+        defer std.os.close(move receiver) ?? ()
+        let sent = try { std.os.send_all(sender, b"partial")?; true } catch { std.os.Errno { .. } => false }
+        std.os.close(move sender)?
+        assert sent
+        let truncated = try { let _ = read(receiver, 32)?; false } catch { Error.Truncated => true, _ => ? }
+        assert truncated
+        let broken = try { write(receiver, "reply")?; false } catch {
+            std.os.Errno { code } => code == std.os.EPIPE,
+            _ => ?,
+        }
+        assert broken
+    }
+}
+
+test "daemon IPC times out incomplete frames and rejects multiline writes" {
+    provide { std.os.Libc, std.sys.Clock.Live } {
+        let (sender, receiver) = std.os.unix_pair()?
+        defer std.os.close(move sender) ?? ()
+        defer std.os.close(move receiver) ?? ()
+        let multiline = try { write(sender, "a\nb")?; false } catch { Error.EmbeddedNewline => true, _ => ? }
+        assert multiline
+        std.os.send_all(sender, b"partial")?
+        let timed_out = try { let _ = read_with_budget(receiver, 32, 10_000_000)?; false } catch { Error.Timeout => true, _ => ? }
+        assert timed_out
+    }
+}

@@ -135,10 +135,18 @@ priv fn state_home() -> str needs { std.sys.Env } fails { Error } {
     std.path.join(home, ".vaskor")
 }
 
+pub fn private_state(create: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Error } {
+    let path = state_home()?
+    if create { ensure_private_dir(path)? }
+    else { check_private_dir(path)? }
+    path
+}
+
+pub fn mock_response(prompt: str) -> str { "[mock] Received: $prompt\n" }
+
 pub fn start_session(session: Session) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Error } {
     if !is_session_id(session.id) { fail .StateDirectory }
-    let state = state_home()?
-    ensure_private_dir(state)?
+    let state = private_state(true)?
     let sessions = std.path.join(state, "sessions")
     ensure_private_dir(sessions)?
     let run = std.path.join(sessions, session.id)
